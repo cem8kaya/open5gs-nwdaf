@@ -48,6 +48,26 @@ lsb_release -a
 # Expected: Ubuntu 20.04.x LTS
 ```
 
+### Ubuntu 22.04 / 24.04 (short path)
+
+The rest of this guide is written for 20.04. On 22.04 and 24.04 the apt
+toolchain is new enough (CMake ≥ 3.22, GCC 11–14, OpenSSL 3), so sections 2
+and 3 reduce to:
+
+```bash
+sudo apt install -y build-essential cmake git pkg-config \
+    libssl-dev libsystemd-dev libsqlite3-dev libnghttp2-dev libcurl4-openssl-dev \
+    curl jq python3        # jq and python3 are for the test tools (section 10)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNWDAF_BUILD_TESTS=ON
+cmake --build build --parallel "$(nproc)"
+```
+
+Or, from the repository root, `./build.sh --deps --tests` does both steps and
+runs the tests (`./build.sh --help` for the options). TLS and HTTP/2 are on by
+default, so this is the `rel18-sbi` profile. GCC 13
+and 14 are supported: warnings are errors only in this project's code, not in
+the fetched dependencies (BUILD-01).
+
 ---
 
 ## 2. Install Build Toolchain
@@ -107,23 +127,11 @@ cmake --version  # Should print: 3.28.x or higher
 
 ## 3. Install Runtime Dependencies
 
-### 3.1 yaml-cpp
+### 3.1 yaml-cpp, spdlog, nlohmann/json, cpp-httplib, Catch2
 
-```bash
-sudo apt install -y libyaml-cpp-dev
-
-# Verify
-pkg-config --modversion yaml-cpp
-```
-
-### 3.2 spdlog
-
-```bash
-sudo apt install -y libspdlog-dev
-
-# Verify
-pkg-config --modversion spdlog 2>/dev/null || echo "spdlog installed (no pkg-config entry on Ubuntu 20)"
-```
+Nothing to install: CMake fetches pinned versions of these at configure time
+(`FetchContent`), so the first configure needs network access. Don't install
+them from apt; the build doesn't use system copies.
 
 ### 3.3 libsystemd-dev (for sd-journal API — optional for local dev)
 
@@ -148,6 +156,21 @@ cpp-httplib, which **requires OpenSSL ≥ 3.0**. Ubuntu 20.04 ships OpenSSL
 
 - **Ubuntu 20.04:** build with **`-DNWDAF_USE_TLS=OFF`** (all other features work).
 - **Ubuntu 22.04+ (OpenSSL 3.0):** TLS builds normally; install `libssl-dev`.
+
+### 3.3c HTTP/2 libraries (required by default)
+
+The 3GPP Nnwdaf interfaces are served over HTTP/2 (`NWDAF_USE_HTTP2`, **ON by
+default**), which needs nghttp2 and libcurl. Without them the configure step
+stops at `find_package(CURL REQUIRED)`:
+
+```bash
+sudo apt install -y libnghttp2-dev libcurl4-openssl-dev
+```
+
+`-DNWDAF_USE_HTTP2=OFF` builds without them, but that `dev-legacy` build can't
+register with an Open5GS NRF, which only accepts HTTP/2. The first configure
+also downloads the official 3GPP OpenAPI files (see the README), so it needs
+network access.
 
 ### 3.4 MongoDB C++ Driver (optional)
 
@@ -180,13 +203,7 @@ pkg-config --modversion libmongocxx
 
 ### 3.5 Catch2 (test framework)
 
-```bash
-cd /tmp
-git clone https://github.com/catchorg/Catch2.git --branch v3.5.2 --depth=1
-cd Catch2
-cmake -S . -B build -DBUILD_TESTING=OFF
-sudo cmake --build build --target install --parallel 4
-```
+Fetched by CMake with `-DNWDAF_BUILD_TESTS=ON` (see 3.1).
 
 ---
 
@@ -653,6 +670,49 @@ sleep 30
 curl -s -X POST http://localhost:7779/nwdaf-analytics/v1/train | python3 -m json.tool
 ```
 
+### The 3GPP interfaces, with the test tools
+
+The Rel-18 interfaces answer on port 7780 over HTTP/2. The tools in `tools/`
+feed and query them without a core or UEs (needs `jq` and `python3`). The
+short way is `tools/nwdaf-local`: it starts the fake Open5GS data, the
+notification sink and the NWDAF with `config/nwdaf-local.yaml`, prints example
+queries, and stops everything on Ctrl-C (`--check` runs smoke checks instead).
+Step by step:
+
+```bash
+# 1. Synthetic Open5GS AMF/SMF metrics
+tools/nwdaf-fake-oam --ues 4 --req-rate 2 --fail-ratio 0.25 &
+```
+
+Point `config/nwdaf.yaml` at it and give the analytics their configuration,
+then restart the NWDAF:
+
+```yaml
+  oam_metrics_endpoints:
+    AMF: "http://127.0.0.1:9090/amf/metrics"
+    SMF: "http://127.0.0.1:9090/smf/metrics"
+  slice_capacity:
+    - snssai: {sst: 1}
+      max_ues: 10
+      max_pdu_sessions: 10
+  served_tai_list:
+    - {tac: 1}
+```
+
+```bash
+# 2. What is advertised, and why not the rest
+tools/nwdaf-cli health
+
+# 3. Queries
+tools/nwdaf-cli get SLICE_LOAD_LEVEL --any-slice
+tools/nwdaf-cli get NETWORK_PERFORMANCE --nw-perf NUM_OF_UE --nw-perf SESS_SUCC_RATIO --tai 999-70-1
+
+# 4. A subscription, and a consumer that prints its notifications
+./build/nwdaf-notify-sink --port 9999 &
+tools/nwdaf-cli subscribe SLICE_LOAD_LEVEL --snssai 1 --threshold 60 --notify http://127.0.0.1:9999/n
+curl 'http://127.0.0.1:9090/set?ues=9'     # crosses 60 %: the sink prints the report
+```
+
 ---
 
 ## 11. VS Code Debugging
@@ -693,127 +753,98 @@ curl -s -X POST http://localhost:7779/nwdaf-analytics/v1/train | python3 -m json
 
 ## 12. Deploy to Open5GS Node
 
-Once you are satisfied with local testing, deploy to a machine running Open5GS.
+Once you are satisfied with local testing, deploy to the machine running
+Open5GS (v2.8.0 is the verified version). The README's **Installation** and
+**Open5GS compatibility** sections are the reference; this is the short path.
 
-### 12.1 Build for production
-
-```bash
-mkdir -p build-release && cd build-release
-
-cmake .. \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DNWDAF_USE_SD_JOURNAL=ON \
-    -DNWDAF_BUILD_TESTS=OFF
-
-make -j$(nproc)
-```
-
-### 12.2 Install
+### 12.1 Build and install
 
 ```bash
-# Copy binary
-sudo cp build-release/open5gs-nwdafd /usr/local/bin/
-sudo chmod 755 /usr/local/bin/open5gs-nwdafd
-
-# Install config
-sudo mkdir -p /etc/open5gs
-sudo cp config/nwdaf.yaml /etc/open5gs/nwdaf.yaml
-
-# Create model and log directories
-sudo mkdir -p /opt/nwdaf/models
-sudo mkdir -p /var/log/open5gs
-sudo chown -R $(whoami):$(whoami) /opt/nwdaf
-
-# Install systemd service
-sudo cp systemd/open5gs-nwdafd.service /etc/systemd/system/
-sudo systemctl daemon-reload
+./build.sh --deps --install        # the Rel-18 profile (HTTP/2 + TLS); Ubuntu 20.04: --profile full
 ```
 
-> **Type=notify**: The unit file uses `Type=notify` with `WatchdogSec=30` and
-> expects the daemon to call `sd_notify(READY=1)`. This path is only compiled
-> in when `-DNWDAF_USE_SD_JOURNAL=ON` (see `src/main.cpp:117`). If you build
-> without sd-journal support and drop the binary behind this unit, systemd
-> will time out the startup — either flip the build option back on or edit
-> the unit to `Type=simple` and remove `WatchdogSec`.
+This installs the daemon and tools to `/usr/local/bin`, the configuration to
+`/etc/open5gs/nwdaf.yaml`, the OpenAPI files to `/etc/open5gs/openapi/` and the
+systemd unit. The unit runs as the Open5GS packages' `open5gs` user and may
+write only to `/opt/nwdaf` and `/var/log/open5gs`, so `build.sh` creates
+`/opt/nwdaf`, hands it to that user, and adds the user to `systemd-journal` to
+read the NFs' journals.
 
-### 12.3 Adapt `nwdaf.yaml` for your Open5GS deployment
+> **Type=notify**: the unit expects `sd_notify(READY=1)`, which is only built
+> with `NWDAF_USE_SD_JOURNAL=ON` (the `rel18` and `full` profiles). With the
+> `minimal` profile, change the unit to `Type=simple`.
 
-Edit `/etc/open5gs/nwdaf.yaml`:
+### 12.2 Check the Open5GS data sources
+
+Open5GS serves its metrics, and the AMF's per-UE list, from the `metrics:`
+block of each NF's YAML, on loopback by default:
+
+```bash
+curl -s http://127.0.0.5:9090/metrics | grep registeredsubnbr     # AMF (once UEs register)
+curl -s http://127.0.0.4:9090/metrics | grep pdusessioncreation    # SMF
+curl -s http://127.0.0.5:9090/ue-info | jq .pager                  # AMF per-UE list
+```
+
+### 12.3 Adapt `nwdaf.yaml`
+
+Edit `/etc/open5gs/nwdaf.yaml`; each setting is explained in the file:
 
 ```yaml
 nwdaf:
-  plmn_mcc: "999"      # ← your PLMN
+  nf_instance_id: "<uuidgen output>"    # once, and keep it
+  plmn_mcc: "999"                       # amf.yaml plmn_id
   plmn_mnc: "70"
-
-  # Adjust to your kernel interface names
-  throughput_interfaces:
-    - "ogstun"
-    - "ens4"        # or eth0, ens3, etc.
-
-  # Adjust MongoDB if using a non-default setup
-  mongodb_uri: "mongodb://127.0.0.1:27017"
-  mongodb_db:  "open5gs"
-
-  nrf_uri: "http://127.0.0.1:7777"
-  nrf_register_on_startup: true
-
-  log_level: "info"
-  log_file: "/var/log/open5gs/nwdaf.log"
+  nrf_uri: "http://127.0.0.10:7777"     # the Open5GS NRF (not 127.0.0.1)
+  nrf_nf_discovery: true                # NF_LOAD
+  oam_metrics_endpoints:
+    AMF: "http://127.0.0.5:9090/metrics"
+    SMF: "http://127.0.0.4:9090/metrics"
+  amf_ue_info_endpoint: "http://127.0.0.5:9090/ue-info"   # UE_MOBILITY, NUM_OF_UE
+  served_tai_list:                      # amf.yaml tai list
+    - {tac: 1}
+  slice_capacity:                       # your admission maxima → slice load level
+    - snssai: {sst: 1}
+      max_ues: 1000
+      max_pdu_sessions: 2000
 ```
 
-### 12.4 Start and enable the service
+### 12.4 Start and verify
 
 ```bash
-sudo systemctl enable open5gs-nwdafd
-sudo systemctl start  open5gs-nwdafd
-
-# Verify
-sudo systemctl status open5gs-nwdafd
-
-# Health check
-curl http://localhost:7779/nwdaf-analytics/v1/health
+sudo systemctl enable --now open5gs-nwdafd
+nwdaf-cli health        # sources up, advertised analytics, what the rest lack, open5gs.verified
 ```
+
+After editing the file, `sudo systemctl reload open5gs-nwdafd` applies the
+data-source, capability, window and prediction settings without a restart.
 
 ### 12.5 View logs
 
 ```bash
-# Journald (recommended)
 sudo journalctl -u open5gs-nwdafd -f
-
-# Log file
 tail -f /var/log/open5gs/nwdaf.log
 ```
 
 ### 12.6 NRF registration
 
-The NWDAF registers itself with the NRF on startup (if `nrf_register_on_startup: true`).
-Verify the registration:
+The NWDAF registers with the NRF at startup (`nrf_register_on_startup: true`).
+The Open5GS NRF speaks HTTP/2 only:
 
 ```bash
-curl http://127.0.0.1:7777/nnrf-nfm/v1/nf-instances | python3 -m json.tool | grep -A5 NWDAF
+curl -s --http2-prior-knowledge "http://127.0.0.10:7777/nnrf-nfm/v1/nf-instances?nf-type=NWDAF" | jq
 ```
 
 ---
 
 ## 13. Troubleshooting
 
-### Build fails: `Could not find yaml-cpp`
+### Build fails in yaml-cpp, spdlog or fmt headers
 
-```bash
-sudo apt install -y libyaml-cpp-dev
-# If still not found, specify path explicitly:
-cmake .. -Dyaml-cpp_DIR=/usr/lib/x86_64-linux-gnu/cmake/yaml-cpp
-```
-
-### Build fails: `Could not find spdlog`
-
-```bash
-sudo apt install -y libspdlog-dev
-# Ubuntu 20 spdlog version may be old; build from source if needed:
-cd /tmp && git clone https://github.com/gabime/spdlog.git --branch v1.13.0 --depth=1
-cd spdlog && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-sudo cmake --build build --target install
-```
+These come from `FetchContent`, not from apt. A `-Werror=dangling-reference`
+error in spdlog's bundled fmt (GCC 13 and later) means a checkout from before
+BUILD-01: pull the current branch. yaml-cpp 0.8.0 doesn't build with GCC 16 or
+later (a missing `<cstdint>`); use GCC ≤ 15. With CMake 4, add
+`-DCMAKE_POLICY_VERSION_MINIMUM=3.5`.
 
 ### Build fails: `FetchContent cmake error` (no internet)
 

@@ -47,8 +47,10 @@ public:
     // PROD-03: expose collector data for Prometheus metrics endpoint
     std::pair<double,double>   getCurrentThroughput() const;   // {dl_kbps, ul_kbps}
     std::vector<NfMetric>      getCurrentNfMetrics()  const;
-
-    static const std::set<std::string> VALID_ANALYTICS_IDS;
+    std::vector<NwdafOamSource> getOamSources()       const;   // H1.1
+    std::vector<NwdafOamScrape> getOamHistory(const std::string& nf_type) const;   // H1.2
+    std::shared_ptr<const NwdafUeLocationTracker> getUeLocations() const;        // H1.1
+    std::vector<NwdafNfLoadScrape> getNfLoadHistory() const;                     // H1.7
 
     // ARCH-01: data-quality-driven confidence computation (public for testability)
     // Returns 0 if data_points < min_points; otherwise scales linearly with

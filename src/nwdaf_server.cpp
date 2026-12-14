@@ -1,4 +1,7 @@
 #include "nwdaf_server.hpp"
+#include "nwdaf_data_sources.hpp"
+#include "nwdaf_open5gs_compat.hpp"
+#include "nwdaf_analytics_catalogue.hpp"
 #include <spdlog/spdlog.h>
 #include <nlohmann/json.hpp>
 #include <random>
@@ -8,25 +11,43 @@
 #include <thread>
 #include <chrono>
 #include <cstdlib>
+#include <cctype>
 
 NwdafServer::NwdafServer(NwdafAnalyticsEngine& engine,
                          NwdafSubscriptionStore& subs,
-                         const NwdafConfig& config)
+                         const NwdafConfig& config,
+                         std::shared_ptr<NwdafNfMonitor> nf_monitor,
+                         std::shared_ptr<NwdafLiveConfig> live)
     : engine_(engine), subs_(subs), config_(config),
+      live_(live ? std::move(live) : std::make_shared<NwdafLiveConfig>(config)),
+      sbi_(engine, subs, config, std::move(nf_monitor), live_),
+#ifdef NWDAF_USE_TLS
+      oauth_schema_(config.openapi_3gpp_dir),
+#endif
       rate_limiter_(config.rate_limit_per_ip_rps, config.rate_limit_global_rps)
 {
     // ARCH-05: instantiate SSLServer when TLS is enabled and compiled in,
     // otherwise fall back to plain HTTP.
 #ifdef NWDAF_USE_TLS
     if (config.tls_enabled) {
+        // H1.10: a configured client CA turns on mutual TLS (TS 33.501 §13.1).
+        // httplib does not report a CA that failed to load, so check it here
+        // rather than start a server that silently rejects every client.
+        const bool mtls = !config.tls_ca_file.empty();
+        if (mtls && !std::ifstream(config.tls_ca_file)) {
+            spdlog::error("tls_ca_file {} is not readable", config.tls_ca_file);
+            throw std::runtime_error("Invalid TLS client CA path");
+        }
         auto ssl_svr = std::make_unique<httplib::SSLServer>(
-            config.tls_cert_file.c_str(), config.tls_key_file.c_str());
+            config.tls_cert_file.c_str(), config.tls_key_file.c_str(),
+            mtls ? config.tls_ca_file.c_str() : nullptr);
         if (!ssl_svr->is_valid()) {
             spdlog::error("Failed to load TLS cert={} or key={}", config.tls_cert_file, config.tls_key_file);
             throw std::runtime_error("Invalid TLS certificate or key path");
         }
         svr_ = std::move(ssl_svr);
-        spdlog::info("TLS enabled: cert={} key={}", config.tls_cert_file, config.tls_key_file);
+        spdlog::info("TLS enabled: cert={} key={} mTLS={}", config.tls_cert_file,
+                     config.tls_key_file, mtls ? config.tls_ca_file : "off");
     } else {
         svr_ = std::make_unique<httplib::Server>();
     }
@@ -37,6 +58,17 @@ NwdafServer::NwdafServer(NwdafAnalyticsEngine& engine,
     }
     svr_ = std::make_unique<httplib::Server>();
 #endif
+    // H1.10: OAuth 2.0 access tokens on the 3GPP interfaces (fail closed).
+    if (config.oauth_enabled) {
+#ifdef NWDAF_USE_TLS
+        token_validator_ = std::make_unique<NwdafAccessTokenValidator>(
+            config, NwdafAccessTokenValidator::keysFromConfig(config), &oauth_schema_);
+#else
+        throw std::runtime_error("oauth_enabled requires a build with NWDAF_USE_TLS");
+#endif
+    }
+    // SEC-03: the HTTP/1.1 listener has the HTTP/2 one's body limit (413 above it).
+    svr_->set_payload_max_length(NwdafSbiService::MAX_BODY_BYTES);
     setupRoutes();
 }
 
@@ -50,15 +82,7 @@ static json errorResponse(int status, const std::string& title, const std::strin
     };
 }
 
-static std::string nowISO() {
-    auto now = std::chrono::system_clock::now();
-    auto t = std::chrono::system_clock::to_time_t(now);
-    struct tm tm_buf;
-    gmtime_r(&t, &tm_buf);
-    char buf[32];
-    strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_buf);
-    return buf;
-}
+static std::string nowISO() { return NwdafSbiService::formatDateTime(std::chrono::system_clock::now()); }
 
 // PROD-05: generate an 8-hex-char short request ID when the caller sends none
 static std::string generateShortId() {
@@ -77,6 +101,14 @@ void NwdafServer::setupRoutes() {
         if (config_.oauth_enabled) {
             // Allow healthcheck without auth
             if (req.path == "/nwdaf-analytics/v1/health") {
+                return httplib::Server::HandlerResponse::Unhandled;
+            }
+            // H1.10: the 3GPP interfaces validate the token in serve3gpp().
+            // SEC-01: except the deprecated JSON-body POST on the analytics
+            // path, which is the operator handler and gets the check below.
+            static const std::string analytics = std::string(NwdafSbiService::ANALYTICS_INFO_ROOT) + "/analytics";
+            const bool deprecated_post = req.method == "POST" && req.path == analytics;
+            if (NwdafSbiService::handles(req.path) && !deprecated_post) {
                 return httplib::Server::HandlerResponse::Unhandled;
             }
             if (req.has_header("Authorization")) {
@@ -108,11 +140,32 @@ void NwdafServer::setupRoutes() {
             handleGetAnalytics(req, res);
         });
 
-    // P1-1: Spec-compliant POST for Nnwdaf_AnalyticsInfo
+    // P1-1 (deprecated, non-standard): JSON-body analytics request. TS 29.520
+    // defines Nnwdaf_AnalyticsInfo as the GET registered below.
     svr_->Post("/nnwdaf-analyticsinfo/v1/analytics",
         [this](const httplib::Request& req, httplib::Response& res) {
             handlePostAnalytics(req, res);
         });
+
+    // H1.7: 3GPP Nnwdaf_AnalyticsInfo and Nnwdaf_EventsSubscription. Every
+    // method is routed so unsupported ones get 405 + Allow (TS 29.500 §5.2.7.2).
+    auto sbi = [this](const httplib::Request& req, httplib::Response& res) {
+        handle3gpp(req, res);
+    };
+    const std::string analytics = std::string(NwdafSbiService::ANALYTICS_INFO_ROOT) + "/analytics";
+    const std::string subs = std::string(NwdafSbiService::EVENTS_SUBSCRIPTION_ROOT) + "/subscriptions";
+    const std::string sub  = subs + "/([^/]+)";
+    svr_->Get(analytics, sbi);
+    svr_->Put(analytics, sbi);
+    svr_->Delete(analytics, sbi);
+    svr_->Patch(analytics, sbi);
+    for (const auto& path : {subs, sub}) {
+        svr_->Get(path, sbi);
+        svr_->Post(path, sbi);
+        svr_->Put(path, sbi);
+        svr_->Delete(path, sbi);
+        svr_->Patch(path, sbi);
+    }
 
     svr_->Post("/nwdaf-analytics/v1/subscriptions",
         [this](const httplib::Request& req, httplib::Response& res) {
@@ -175,12 +228,129 @@ void NwdafServer::setupRoutes() {
         });
 }
 
+const char* NwdafServer::transportProfile(const NwdafConfig& config) {
+#ifdef NWDAF_USE_HTTP2
+    if (config.sbi_h2_port > 0) return "rel18-sbi";
+#else
+    (void)config;
+#endif
+    return "dev-legacy";
+}
+
+SbiResponse NwdafServer::serve3gpp(const SbiRequest& req, const std::string& remote_addr) {
+    if (!NwdafSbiService::handles(req.path))
+        return {404, "", "", {}};
+#ifdef NWDAF_USE_TLS
+    SbiRequest authorized;
+    if (token_validator_) {
+        // H1.10: TS 33.501 §13.4.1.1.2 step 2; responses per TS 29.500 §6.7.3.
+        const bool info = req.path.rfind(NwdafSbiService::ANALYTICS_INFO_ROOT, 0) == 0;
+        const std::string service = info ? "nnwdaf-analyticsinfo" : "nnwdaf-eventssubscription";
+        const std::string realm = req.api_root +
+            (info ? NwdafSbiService::ANALYTICS_INFO_ROOT : NwdafSbiService::EVENTS_SUBSCRIPTION_ROOT);
+        auto it = req.headers.find("authorization");
+        const NwdafTokenCheck tc = token_validator_->check(
+            it == req.headers.end() ? "" : it->second, service, req.client_nf_instance_id);
+        switch (tc.outcome) {
+        case NwdafTokenCheck::Ok:
+            break;
+        case NwdafTokenCheck::Missing:
+            return {401, "", "", {{"WWW-Authenticate", "Bearer realm=\"" + realm + "\""}}};
+        case NwdafTokenCheck::Invalid: {
+            spdlog::info("OAuth2: rejected token for {} ({})", service, tc.reason);
+            SbiResponse r{401, "", "", {{"WWW-Authenticate",
+                "Bearer realm=\"" + realm + "\", error=\"invalid_token\""}}};
+            if (!tc.missing_claims.empty()) {
+                json ip = json::array();
+                for (const auto& c : tc.missing_claims) ip.push_back({{"param", c}, {"reason", "missing claim"}});
+                r.content_type = "application/problem+json";
+                r.body = json{{"title", "Unauthorized"}, {"status", 401},
+                              {"cause", "ACCESS_TOKEN_CLAIM_MISSING"}, {"invalidParams", ip}}.dump();
+            }
+            return r;
+        }
+        case NwdafTokenCheck::InsufficientScope:
+            return {403, "", "", {{"WWW-Authenticate", "Bearer realm=\"" + realm +
+                "\", error=\"insufficient_scope\", scope=\"" + service + "\""}}};
+        }
+        if (tc.claims.contains("analyticsIdList")) {
+            authorized = req;
+            authorized.authorized_analytics = tc.claims["analyticsIdList"].get<std::set<std::string>>();
+        }
+    }
+    const SbiRequest& effective = authorized.authorized_analytics ? authorized : req;
+#else
+    const SbiRequest& effective = req;
+#endif
+    if (!rate_limiter_.allow(remote_addr))
+        // TS 29.500 Table 5.2.7.2-1: excessive request rate.
+        return {429, "application/problem+json",
+                json{{"title", "Too Many Requests"}, {"status", 429},
+                     {"cause", "NF_CONGESTION_RISK"},
+                     {"detail", "request rate limit exceeded"}}.dump(),
+                {{"Retry-After", "1"}}};
+    return sbi_.dispatch(effective);
+}
+
+void NwdafServer::handle3gpp(const httplib::Request& req, httplib::Response& res) {
+    SbiRequest sreq;
+    sreq.method = req.method;
+    sreq.path   = req.path;
+    sreq.query.insert(req.params.begin(), req.params.end());
+    for (const auto& [k, v] : req.headers) {
+        std::string key = k;
+        for (auto& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        sreq.headers.emplace(key, v);
+    }
+    sreq.body = req.body;
+    const std::string host = req.has_header("Host") ? req.get_header_value("Host")
+        : config_.sbi_bind_address + ":" + std::to_string(config_.sbi_port);
+    sreq.api_root = std::string(config_.tls_enabled ? "https" : "http") + "://" + host;
+#ifdef NWDAF_USE_TLS
+    // H1.10: the consumer's NF Instance ID from its TLS client certificate.
+    if (req.ssl) {
+        if (X509* cert = SSL_get1_peer_certificate(req.ssl)) {
+            sreq.client_nf_instance_id = nwdafNfInstanceIdFromCert(cert);
+            X509_free(cert);
+        }
+    }
+#endif
+
+    SbiResponse out = serve3gpp(sreq, req.remote_addr);
+    res.status = out.status;
+    for (const auto& [k, v] : out.headers) res.set_header(k, v);
+    if (!out.body.empty()) res.set_content(out.body, out.content_type);
+}
+
 void NwdafServer::start() {
-    spdlog::info("NWDAF SBI server starting on {}:{}", config_.sbi_bind_address, config_.sbi_port);
+#ifdef NWDAF_USE_HTTP2
+    // H1.8: the 3GPP interfaces over HTTP/2 (TS 29.500 §5.2) on their own port.
+    if (config_.sbi_h2_port > 0) {
+        NwdafH2Server::Options opts;
+        opts.bind_address = config_.sbi_bind_address;
+        opts.port         = config_.sbi_h2_port;
+        opts.tls          = config_.tls_enabled;
+        opts.cert_file    = config_.tls_cert_file;
+        opts.key_file     = config_.tls_key_file;
+        opts.ca_file      = config_.tls_ca_file;
+        h2_ = std::make_unique<NwdafH2Server>(opts,
+            [this](const SbiRequest& req, const std::string& remote) { return serve3gpp(req, remote); });
+        h2_->start();
+    }
+#endif
+    spdlog::info("NWDAF SBI transport profile: {}{}", transportProfile(config_),
+                 std::string(transportProfile(config_)) == "dev-legacy"
+                     ? " — the 3GPP interfaces are served over HTTP/1.1 only, which is "
+                       "transport non-compliant (TS 29.500 §5.2)" : "");
+    spdlog::info("NWDAF operator API starting on {}:{} (HTTP/1.1)",
+                 config_.sbi_bind_address, config_.sbi_port);
     svr_->listen(config_.sbi_bind_address.c_str(), config_.sbi_port);
 }
 
 void NwdafServer::stop() {
+#ifdef NWDAF_USE_HTTP2
+    if (h2_) h2_->stop();
+#endif
     svr_->stop();
 }
 
@@ -208,6 +378,18 @@ static std::string resolveReqId(const httplib::Request& req) {
            : generateShortId();
 }
 
+// H1.7: operator-API analytics-ID resolution, shared by the GET and POST
+// handlers. Legacy spellings are rewritten to their Rel-18 ID in place;
+// returns false when the result is not served by the operator API.
+static bool resolveOperatorId(std::string& analytics_id) {
+    std::string canonical = NwdafAnalyticsCatalogue::canonicalOperatorId(analytics_id);
+    if (canonical != analytics_id) {
+        spdlog::debug("Normalizing {} → {}", analytics_id, canonical);
+        analytics_id = canonical;
+    }
+    return NwdafAnalyticsCatalogue::OPERATOR_IDS.count(analytics_id) > 0;
+}
+
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
 void NwdafServer::handleHealth(const httplib::Request& req, httplib::Response& res) {
@@ -217,6 +399,44 @@ void NwdafServer::handleHealth(const httplib::Request& req, httplib::Response& r
         {"nfType",       "NWDAF"},
         {"nfInstanceId", config_.nf_instance_id},
         {"ts",           nowISO()},
+        // H1.8: rel18-sbi (HTTP/2) or dev-legacy (transport non-compliant).
+        {"sbiTransportProfile", transportProfile(config_)},
+        // H1.1: the NFs' Prometheus metrics endpoints (OAM input).
+        {"oamSources", [&] {
+            json out = json::array();
+            for (const auto& src : engine_.getOamSources()) {
+                json s = {{"nfType", src.nf_type}, {"endpoint", src.endpoint},
+                          {"up", src.up}, {"samples", src.count}};
+                if (src.last_success.time_since_epoch().count() != 0)
+                    s["lastSuccess"] = NwdafSbiService::formatDateTime(src.last_success);
+                out.push_back(s);
+            }
+            return out;
+        }()},
+        // QOL-03: what the 3GPP interfaces advertise, and why the other
+        // implemented analytics aren't (the configuration they lack).
+        {"rel18Analytics", {
+            {"advertised",    NwdafAnalyticsCatalogue::rel18Advertised(*live_->get())},
+            {"notAdvertised", NwdafAnalyticsCatalogue::rel18NotAdvertised(*live_->get())}
+        }},
+        // COMPAT-02: the declared Open5GS version and the workarounds in force.
+        {"open5gs", [&] {
+            json ids = json::array();
+            for (const auto& q : NwdafOpen5gsCompat::quirks()) ids.push_back(q.id);
+            return json{{"version", config_.open5gs_version},
+                        {"verified", NwdafOpen5gsCompat::verified(config_.open5gs_version)},
+                        {"workarounds", ids}};
+        }()},
+        // COMPAT-01: the source of each analytics input (null = none).
+        {"dataSources", [&] {
+            const auto snapshot = live_->get();
+            json out = json::object();
+            for (auto input : NwdafDataSources::all()) {
+                const auto src = NwdafDataSources::sourceOf(input, *snapshot);
+                out[NwdafDataSources::name(input)] = src ? json(*src) : json();
+            }
+            return out;
+        }()},
         {"nfProfile", {
             {"nfType",       "NWDAF"},
             {"nfInstanceId", config_.nf_instance_id},
@@ -224,7 +444,7 @@ void NwdafServer::handleHealth(const httplib::Request& req, httplib::Response& r
                 // H1.4: advertise the live catalogue rather than a duplicated
                 // literal list, so a new analytics ID is exposed to NF consumers
                 // (and the NRF profile) the moment it is registered.
-                {"analyticsIds", NwdafAnalyticsEngine::VALID_ANALYTICS_IDS}
+                {"analyticsIds", NwdafAnalyticsCatalogue::OPERATOR_IDS}
             }}
         }}
     };
@@ -272,15 +492,7 @@ void NwdafServer::handleGetAnalytics(const httplib::Request& req, httplib::Respo
 
     std::string analytics_id = req.get_param_value("analyticsId");
 
-    // COMP-05: normalize the uppercase-only variant to the canonical mixed-case form
-    if (analytics_id == "QOS_SUSTAINABILITY") {
-        spdlog::debug("Normalizing QOS_SUSTAINABILITY → QoS_SUSTAINABILITY");
-        analytics_id = "QoS_SUSTAINABILITY";
-    }
-
-    if (NwdafAnalyticsEngine::VALID_ANALYTICS_IDS.find(analytics_id) ==
-        NwdafAnalyticsEngine::VALID_ANALYTICS_IDS.end())
-    {
+    if (!resolveOperatorId(analytics_id)) {
         res.set_content(errorResponse(422, "Unprocessable Entity",
                                       "Unknown analyticsId: " + analytics_id).dump(),
                         "application/problem+json");
@@ -365,11 +577,7 @@ void NwdafServer::handlePostAnalytics(const httplib::Request& req, httplib::Resp
         }
         
         analytics_id = body["analyticsId"].get<std::string>();
-        if (analytics_id == "QOS_SUSTAINABILITY") {
-            analytics_id = "QoS_SUSTAINABILITY";
-        }
-        
-        if (NwdafAnalyticsEngine::VALID_ANALYTICS_IDS.find(analytics_id) == NwdafAnalyticsEngine::VALID_ANALYTICS_IDS.end()) {
+        if (!resolveOperatorId(analytics_id)) {
             res.set_content(errorResponse(422, "Unprocessable Entity", "Unknown analyticsId: " + analytics_id).dump(), "application/problem+json");
             res.status = 422;
             logAndFinish(analytics_id, "");

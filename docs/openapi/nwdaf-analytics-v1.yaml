@@ -23,14 +23,17 @@ info:
 
       * `GET /nwdaf-analytics/v1/analytics` — query-parameter form, convenient
         for operators, dashboards and `curl`.
-      * `POST /nnwdaf-analyticsinfo/v1/analytics` — the TS 29.520-aligned form
-        used by NF consumers, carrying DNN and S-NSSAI filters.
+      * `POST /nnwdaf-analyticsinfo/v1/analytics`: a JSON-body form carrying
+        DNN and S-NSSAI filters. **Non-standard:** TS 29.520 defines
+        Nnwdaf_AnalyticsInfo as a `GET` with query parameters. Moving to the
+        standard Rel-18 resources is tracked in docs/3gpp-rel18-compliance.md
+        (roadmap H1.7).
 
     Both return the same envelope, with the analytics-specific payload under
     `analData`.
   license:
-    name: AGPL-3.0-or-later
-    url: https://www.gnu.org/licenses/agpl-3.0.en.html
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
 
 servers:
   - url: http://{host}:{port}
@@ -130,9 +133,10 @@ paths:
   /nnwdaf-analyticsinfo/v1/analytics:
     post:
       tags: [AnalyticsInfo]
-      summary: Retrieve analytics (TS 29.520 form)
+      summary: Retrieve analytics (JSON-body form, non-standard)
       description: |
-        The NF-consumer-facing operation. Accepts DNN and S-NSSAI filters,
+        Not a TS 29.520 operation: Nnwdaf_AnalyticsInfo is specified as a GET
+        with query parameters (roadmap H1.7). Accepts DNN and S-NSSAI filters,
         which are validated against this NWDAF's served slice and DNN — a
         mismatch is a 400 rather than a silently ignored filter.
       operationId: postAnalyticsInfo
@@ -251,11 +255,11 @@ x-analyticsDataSchemas:
   UE_MOBILITY:            '#/components/schemas/UeMobilityData'
   UE_COMMUNICATION:       '#/components/schemas/UeCommunicationData'
   ABNORMAL_BEHAVIOUR:     '#/components/schemas/AbnormalBehaviourData'
-  QoS_SUSTAINABILITY:     '#/components/schemas/QosSustainabilityData'
+  QOS_SUSTAINABILITY:     '#/components/schemas/QosSustainabilityData'
   SERVICE_EXPERIENCE:     '#/components/schemas/ServiceExperienceData'
   NETWORK_PERFORMANCE:    '#/components/schemas/NetworkPerformanceData'
   SM_CONGESTION:          '#/components/schemas/SmCongestionData'
-  REDUNDANT_TRANSMISSION: '#/components/schemas/RedundantTransmissionData'
+  RED_TRANS_EXP:          '#/components/schemas/RedundantTransmissionData'
   DISPERSION:             '#/components/schemas/DispersionData'
 
 components:
@@ -287,19 +291,21 @@ components:
     AnalyticsId:
       type: string
       description: |
-        The analytics catalogue this NWDAF serves. `QOS_SUSTAINABILITY` is
-        accepted on input and normalised to the canonical mixed-case
-        `QoS_SUSTAINABILITY`.
+        The analytics catalogue the operator API serves, spelled as in the
+        Rel-18 `NwdafEvent` enum (TS 29.520). On input this API also accepts
+        two legacy pre-Rel-18 spellings, `QoS_SUSTAINABILITY` and
+        `REDUNDANT_TRANSMISSION`. It normalises them to `QOS_SUSTAINABILITY`
+        and `RED_TRANS_EXP`, and responses always use the Rel-18 spelling.
       enum:
         - NF_LOAD
         - UE_MOBILITY
         - UE_COMMUNICATION
         - ABNORMAL_BEHAVIOUR
-        - QoS_SUSTAINABILITY
+        - QOS_SUSTAINABILITY
         - SERVICE_EXPERIENCE
         - NETWORK_PERFORMANCE
         - SM_CONGESTION
-        - REDUNDANT_TRANSMISSION
+        - RED_TRANS_EXP
         - DISPERSION
 
     ProblemDetails:
@@ -329,6 +335,61 @@ components:
         nfType:       { type: string, enum: [NWDAF] }
         nfInstanceId: { type: string }
         ts:           { type: string }
+        sbiTransportProfile:
+          type: string
+          description: |
+            H1.8: `rel18-sbi` when the 3GPP interfaces are served over HTTP/2
+            (TS 29.500 §5.2); `dev-legacy` when they are HTTP/1.1 only, which
+            is explicitly transport non-compliant.
+          enum: [rel18-sbi, dev-legacy]
+        oamSources:
+          description: |
+            H1.1: the NFs' Prometheus metrics endpoints (`oam_metrics_endpoints`)
+            and the AMF's UE list (`amf_ue_info_endpoint`), read every
+            collection interval as OAM input.
+          type: array
+          items:
+            type: object
+            required: [nfType, endpoint, up, samples]
+            properties:
+              nfType:      { type: string }
+              endpoint:    { type: string }
+              up:          { type: boolean, description: The last scrape succeeded. }
+              samples:     { type: integer, description: Samples in the last successful scrape (for the AMF /ue-info, the UEs listed). }
+              lastSuccess: { type: string, description: Time of the last successful scrape. }
+        rel18Analytics:
+          description: |
+            The analytics the 3GPP interfaces advertise to the NRF with this
+            configuration, and for each other implemented one the
+            configuration it lacks.
+          type: object
+          required: [advertised, notAdvertised]
+          properties:
+            advertised:
+              type: array
+              items: { type: string }
+            notAdvertised:
+              type: object
+              additionalProperties: { type: string }
+        open5gs:
+          description: |
+            COMPAT-02: the declared `open5gs_version`, whether this NWDAF's
+            Open5GS workarounds were verified on it, and their IDs.
+          type: object
+          required: [version, verified, workarounds]
+          properties:
+            version:     { type: string }
+            verified:    { type: boolean }
+            workarounds: { type: array, items: { type: string } }
+        dataSources:
+          description: |
+            The source of each input the Rel-18 analytics are computed from
+            (`config`, `nrf`, or an Open5GS backend such as
+            `open5gs:amf-ue-info`); null when none is configured.
+          type: object
+          additionalProperties:
+            type: string
+            nullable: true
         nfProfile:
           type: object
           required: [nfType, nfInstanceId, nwdafInfo]
@@ -536,7 +597,7 @@ components:
       required: [analyticsId, ts, currentDlKbps, currentUlKbps, predictedDlKbps,
                  predictedUlKbps, dlTrend, ulTrend, violationRisk, sustainability, confidence]
       properties:
-        analyticsId:     { type: string, enum: [QoS_SUSTAINABILITY] }
+        analyticsId:     { type: string, enum: [QOS_SUSTAINABILITY] }
         ts:              { type: string }
         currentDlKbps:   { type: number, minimum: 0 }
         currentUlKbps:   { type: number, minimum: 0 }
@@ -599,7 +660,7 @@ components:
             pduScore:      { type: number, minimum: 0, maximum: 100 }
         confidence:   { type: integer, minimum: 0, maximum: 100 }
 
-    # H1.4 — TS 23.288 §6.16 session-management congestion control experience.
+    # H1.4 — TS 23.288 §6.12 session-management congestion control experience.
     SmCongestionData:
       type: object
       required: [analyticsId, ts, dnn, snssai, congestionLevel, sessionEstAttempts,
@@ -619,7 +680,7 @@ components:
         upLoadPct:       { type: number, minimum: 0 }
         smcceUeList:
           type: object
-          description: TS 23.288 §6.16 — UEs bucketed by observed congestion.
+          description: TS 23.288 §6.12 — UEs bucketed by observed congestion.
           required: [highLevelCongestion, mediumLevelCongestion, lowLevelCongestion]
           properties:
             highLevelCongestion:   { type: array, items: { type: string } }
@@ -632,7 +693,7 @@ components:
         note:       { type: string }
         confidence: { type: integer, minimum: 0, maximum: 100 }
 
-    # H1.4 — TS 23.288 §6.12 redundant transmission experience.
+    # H1.4 — TS 23.288 §6.13 redundant transmission experience.
     RedundantTransmissionData:
       oneOf:
         - $ref: '#/components/schemas/RedundantTransmissionScored'
@@ -644,7 +705,7 @@ components:
                  reliabilityLevel, urllcSuitable, avgDlKbps, avgUlKbps,
                  dataPoints, confidence]
       properties:
-        analyticsId: { type: string, enum: [REDUNDANT_TRANSMISSION] }
+        analyticsId: { type: string, enum: [RED_TRANS_EXP] }
         ts:          { type: string }
         snssai:      { $ref: '#/components/schemas/Snssai' }
         redTransExp:
@@ -679,7 +740,7 @@ components:
       description: Fewer than two samples in the window — nothing to rate.
       required: [analyticsId, ts, reason, dataPoints, confidence]
       properties:
-        analyticsId: { type: string, enum: [REDUNDANT_TRANSMISSION] }
+        analyticsId: { type: string, enum: [RED_TRANS_EXP] }
         ts:          { type: string }
         reason:      { type: string, enum: [INSUFFICIENT_DATA] }
         dataPoints:  { type: integer, minimum: 0 }

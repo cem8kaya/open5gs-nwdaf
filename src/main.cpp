@@ -3,6 +3,10 @@
 #include "nwdaf_analytics.hpp"
 #include "nwdaf_server.hpp"
 #include "nwdaf_subscription.hpp"
+#include "nwdaf_nrf_client.hpp"
+#include "nwdaf_nf_monitor.hpp"
+#include "nwdaf_live_config.hpp"
+#include "nwdaf_open5gs_compat.hpp"
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
@@ -25,48 +29,19 @@
 #endif
 
 static std::atomic<bool>   g_shutdown{false};
-static std::atomic<int>    g_heartbeat_interval{60};
-static NwdafServer*        g_server_ptr    = nullptr;
-static NwdafCollector*     g_collector_ptr = nullptr;
-static NwdafAnalyticsEngine* g_engine_ptr  = nullptr;
-static std::string         g_config_path;
+static std::atomic<bool>   g_reload{false};   // QOL-05: set by SIGHUP
 
-static void signalHandler(int sig) {
-    spdlog::info("Received signal {}, shutting down...", sig);
+// SEC-03: only async-signal-safe work here; the shutdown thread in main()
+// stops the servers (joining their threads) and the collector.
+static void signalHandler(int) {
     g_shutdown = true;
-    if (g_server_ptr)    g_server_ptr->stop();
-    if (g_collector_ptr) g_collector_ptr->stopBackgroundCollection();
 }
 
-// PROD-04: SIGHUP re-reads the config from disk and applies hot-reloadable
-// settings (log level, collection_interval, ewma_alpha, anomaly_contamination).
-// sbi_port and bind_address require a full restart.
+// PROD-04 / QOL-05: SIGHUP asks for a reload; the reload thread in main()
+// does it, outside the signal handler (parsing YAML and logging aren't
+// async-signal-safe). What reloads is NwdafLiveConfig::RELOADABLE.
 static void sighupHandler(int) {
-    spdlog::info("SIGHUP received — reloading configuration from {}", g_config_path);
-    try {
-        auto new_cfg = NwdafConfig::load(g_config_path);
-        spdlog::info("Config reloaded: log_level={} collection_interval={}s ewma_alpha={} contamination={}",
-                     new_cfg.log_level,
-                     new_cfg.collection_interval_seconds,
-                     new_cfg.ewma_alpha,
-                     new_cfg.anomaly_contamination);
-
-        // Apply log level
-        spdlog::level::level_enum level = spdlog::level::info;
-        if      (new_cfg.log_level == "trace") level = spdlog::level::trace;
-        else if (new_cfg.log_level == "debug") level = spdlog::level::debug;
-        else if (new_cfg.log_level == "warn")  level = spdlog::level::warn;
-        else if (new_cfg.log_level == "error") level = spdlog::level::err;
-        spdlog::default_logger()->set_level(level);
-
-        if (g_collector_ptr)
-            g_collector_ptr->updateConfig(new_cfg.collection_interval_seconds, new_cfg.ewma_alpha);
-        if (g_engine_ptr)
-            g_engine_ptr->updateConfig(new_cfg.anomaly_contamination);
-
-    } catch (const std::exception& e) {
-        spdlog::error("Config reload failed: {}", e.what());
-    }
+    g_reload = true;
 }
 
 static void setupLogging(const NwdafConfig& cfg) {
@@ -93,59 +68,6 @@ static void setupLogging(const NwdafConfig& cfg) {
     spdlog::set_default_logger(logger);
 }
 
-static std::unique_ptr<httplib::Client> createHttpClient(const std::string& uri) {
-#ifdef NWDAF_USE_TLS
-    if (uri.find("https://") == 0) {
-        auto cli = std::make_unique<httplib::Client>(uri);
-        cli->enable_server_certificate_verification(false);
-        cli->set_connection_timeout(3, 0);
-        return cli;
-    }
-#endif
-    auto cli = std::make_unique<httplib::Client>(uri);
-    cli->set_connection_timeout(3, 0);
-    return cli;
-}
-
-static bool registerWithNrf(const NwdafConfig& cfg) {
-    using json = nlohmann::json;
-    json body = {
-        {"nfInstanceId", cfg.nf_instance_id},
-        {"nfType",       "NWDAF"},
-        {"nfStatus",     "REGISTERED"},
-        {"heartBeatTimer", cfg.nrf_heartbeat_interval_seconds},
-        {"ipv4Addresses", {cfg.sbi_bind_address}},
-        {"plmnList",     {{{"mcc", cfg.plmn_mcc}, {"mnc", cfg.plmn_mnc}}}},
-        {"nfServices",   {{
-            {"serviceInstanceId", "nwdaf-analytics-1"},
-            {"serviceName",       "nnwdaf-analyticsinfo"},
-            {"versions",          {{{"apiVersionInUri", "v1"}, {"apiFullVersion", "1.0.0"}}}},
-            {"scheme",            "http"},
-            {"nfServiceStatus",   "REGISTERED"},
-            {"ipEndPoints",       {{{"ipv4Address", cfg.sbi_bind_address}, {"port", cfg.sbi_port}}}}
-        }}}
-    };
-    
-    auto cli = createHttpClient(cfg.nrf_uri);
-    std::string path = "/nnrf-nfm/v1/nf-instances/" + cfg.nf_instance_id;
-    
-    auto res = cli->Put(path.c_str(), body.dump(), "application/json");
-    if (res && (res->status == 201 || res->status == 200)) {
-        spdlog::info("NRF registration successful ({} {})", res->status, res->status == 201 ? "Created" : "OK");
-        try {
-            auto res_json = json::parse(res->body);
-            if (res_json.contains("heartBeatTimer")) {
-                g_heartbeat_interval = res_json["heartBeatTimer"].get<int>();
-                spdlog::info("Updated heartbeat interval to {}s from NRF", g_heartbeat_interval.load());
-            }
-        } catch (...) {}
-        return true;
-    } else {
-        int status = res ? res->status : -1;
-        spdlog::warn("NRF registration failed (status {})", status);
-        return false;
-    }
-}
 
 int main(int argc, char* argv[]) {
     std::string config_path = "/etc/open5gs/nwdaf.yaml";
@@ -163,6 +85,7 @@ int main(int argc, char* argv[]) {
 
     setupLogging(config);
     spdlog::info("Open5GS NWDAF starting (instance: {})", config.nf_instance_id);
+    NwdafOpen5gsCompat::announce(config);   // COMPAT-02
 
     NwdafCollector        collector(config);
     NwdafAnalyticsEngine  engine(collector, config);
@@ -175,82 +98,98 @@ int main(int argc, char* argv[]) {
     }
 #endif
     NwdafSubscriptionStore subs(sub_backend);
-    NwdafServer           server(engine, subs, config);
+    // H1.9: NF instance IDs and NRF status for NF_LOAD — configured IDs, and
+    // polls of the NRF when nrf_nf_discovery is set.
+    auto nf_monitor = std::make_shared<NwdafNfMonitor>(config);
+    // QOL-05: the reloadable settings, shared by the SBI, notifier and NRF client.
+    auto live = std::make_shared<NwdafLiveConfig>(config);
+    NwdafServer           server(engine, subs, config, nf_monitor, live);
 
-    g_server_ptr    = &server;
-    g_collector_ptr = &collector;
-    g_engine_ptr    = &engine;
-    g_config_path   = config_path;
     std::signal(SIGTERM, signalHandler);
     std::signal(SIGINT,  signalHandler);
     std::signal(SIGHUP,  sighupHandler);  // PROD-04
 
     collector.startBackgroundCollection();
 
-    if (config.nrf_register_on_startup) {
-        try { registerWithNrf(config); }
-        catch (const std::exception& e) {
-            spdlog::warn("NRF registration error: {}", e.what());
-        }
+    // H1.9: NRF NFManagement — NFRegister now, NFUpdate heartbeats, NFDeregister on exit.
+    NwdafNrfClient nrf(config, live);
+    if (config.nrf_register_on_startup) nrf.registerNf();
+
+    // H1.9: poll the NRF (NFListRetrieval / NFProfileRetrieval).
+    std::thread nrf_poll_thread;
+    if (config.nrf_nf_discovery) {
+        nrf_poll_thread = std::thread([&config, nf_monitor]() {
+            int elapsed = config.nrf_nf_discovery_interval_seconds;   // refresh at once
+            while (!g_shutdown) {
+                if (++elapsed >= config.nrf_nf_discovery_interval_seconds) {
+                    elapsed = 0;
+                    nf_monitor->refresh();
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+        });
     }
 
     // COMP-01: subscription push delivery notifier
     // PROD-03: pass server's atomic counters so /metrics can expose them
 #ifdef NWDAF_ENABLE_PUSH_DELIVERY
     NwdafNotifier notifier(subs, engine, 5,
-                           &server.notif_total_, &server.notif_failures_);
+                           &server.notif_total_, &server.notif_failures_, config, nf_monitor, live);
     notifier.start();
 #endif
 
-    // COMP-02: NRF heartbeat thread (TS 29.510 §5.3.2.4)
+    // COMP-02: NRF heartbeat thread (TS 29.510 §5.3.2.4). The client
+    // re-registers at once when the NRF answers 404; other failures retry with
+    // a capped backoff and re-register after three misses.
     std::thread nrf_hb_thread;
     if (config.nrf_register_on_startup && config.nrf_heartbeat_interval_seconds > 0) {
-        g_heartbeat_interval = config.nrf_heartbeat_interval_seconds;
-        nrf_hb_thread = std::thread([&config]() {
+        nrf_hb_thread = std::thread([&nrf]() {
             int elapsed = 0;
             int miss_count = 0;
-            auto cli = createHttpClient(config.nrf_uri);
-            std::string path = "/nnrf-nfm/v1/nf-instances/" + config.nf_instance_id;
-            
             while (!g_shutdown) {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
                 if (g_shutdown) break;
-                if (++elapsed < g_heartbeat_interval.load()) continue;
+                if (++elapsed < nrf.heartbeatSeconds()) continue;
                 elapsed = 0;
-                try {
-                    nlohmann::json patch = nlohmann::json::array();
-                    patch.push_back({{"op", "replace"}, {"path", "/nfStatus"}, {"value", "REGISTERED"}});
-                    
-                    auto res = cli->Patch(path.c_str(), patch.dump(), "application/json-patch+json");
-                    int status = res ? res->status : -1;
-                    
-                    if (status != 200 && status != 204) {
-                        miss_count++;
-                        spdlog::warn("NRF heartbeat failed ({}), miss count: {}", status, miss_count);
-                        if (miss_count >= 3) {
-                            spdlog::warn("NRF heartbeat missed {} times, re-registering", miss_count);
-                            if (registerWithNrf(config)) {
-                                miss_count = 0;
-                            } else {
-                                // backoff next heartbeat attempt
-                                int backoff = std::min(30, 2 << miss_count);
-                                elapsed = g_heartbeat_interval.load() - backoff;
-                            }
-                        } else {
-                            // Capped exponential backoff for next heartbeat retry (up to 8 seconds)
-                            int backoff = std::min(8, 2 << miss_count);
-                            elapsed = g_heartbeat_interval.load() - backoff;
-                        }
-                    } else {
-                        miss_count = 0;
-                        spdlog::info("NRF heartbeat sent successfully ({} OK)", status);
-                    }
-                } catch (const std::exception& e) {
-                    spdlog::warn("NRF heartbeat exception: {}", e.what());
+                if (nrf.heartbeat() != NwdafNrfClient::Heartbeat::Failed) {
+                    miss_count = 0;
+                    continue;
                 }
+                miss_count = std::min(miss_count + 1, 100);   // SEC-02: bounded
+                if (miss_count >= 3 && nrf.registerNf()) {
+                    miss_count = 0;
+                    continue;
+                }
+                elapsed = nrf.heartbeatSeconds() - NwdafNrfClient::retryDelaySeconds(miss_count);
             }
         });
     }
+
+    // QOL-05: SIGHUP reloads. A setting that fails to validate keeps the
+    // running configuration; a changed NF profile is sent as NFUpdate.
+    std::thread reload_thread([&]() {
+        while (!g_shutdown) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (!g_reload.exchange(false)) continue;
+            spdlog::info("SIGHUP: reloading configuration from {}", config_path);
+            try {
+                const auto r = nwdafApplyReload(NwdafConfig::load(config_path), *live, collector, engine,
+                                                *nf_monitor, config.nrf_register_on_startup ? &nrf : nullptr);
+                if (r.profile_changed && config.nrf_register_on_startup && !r.nrf_updated)
+                    spdlog::warn("SIGHUP: the NF profile changed but NFUpdate failed; the next "
+                                 "re-registration sends it");
+            } catch (const std::exception& e) {
+                spdlog::error("Config reload failed, keeping the running configuration: {}", e.what());
+            }
+        }
+    });
+
+    std::thread shutdown_thread([&]() {
+        while (!g_shutdown) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        spdlog::info("Shutting down...");
+        server.stop();
+        collector.stopBackgroundCollection();
+    });
 
 #ifdef NWDAF_USE_SD_JOURNAL
     sd_notify(0, "READY=1");
@@ -258,12 +197,17 @@ int main(int argc, char* argv[]) {
 
     spdlog::info("NWDAF ready on {}:{}", config.sbi_bind_address, config.sbi_port);
     server.start(); // blocking
+    g_shutdown = true;   // the listener also stops on its own failure
+    shutdown_thread.join();
 
 #ifdef NWDAF_ENABLE_PUSH_DELIVERY
     notifier.stop();
 #endif
 
     if (nrf_hb_thread.joinable()) nrf_hb_thread.join();
+    if (reload_thread.joinable()) reload_thread.join();
+    if (nrf_poll_thread.joinable()) nrf_poll_thread.join();
+    if (config.nrf_register_on_startup) nrf.deregister();
 
 #ifdef NWDAF_USE_SD_JOURNAL
     sd_notify(0, "STOPPING=1");

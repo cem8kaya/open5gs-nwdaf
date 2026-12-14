@@ -31,34 +31,74 @@ This plan is organized into **three horizons** and is explicitly dual-lens: ever
 ## 1a. Execution status
 
 Tracked on the [5G/6G enhancement plan project board](https://github.com/users/cem8kaya/projects/5).
-Last updated **2026-08-23** (release `v1.1.0`).
+Last updated **2026-10-01** (branch `rel18-compliance`; last release `v1.1.0`).
 
 | Item | Issue | Status |
 |---|---|---|
-| H1.1 — Pluggable `IDataSource` ingestion | [#23](https://github.com/cem8kaya/open5gs-nwdaf/issues/23) | Not started |
-| H1.2 — Slice awareness + `SLICE_LOAD_LEVEL` | [#24](https://github.com/cem8kaya/open5gs-nwdaf/issues/24) | Not started |
-| H1.3 — PFCP usage reporting | [#25](https://github.com/cem8kaya/open5gs-nwdaf/issues/25) | Not started |
-| H1.4 — Rel-17/18 catalogue | [#26](https://github.com/cem8kaya/open5gs-nwdaf/issues/26) | **Partial** — `SM_CONGESTION`, `REDUNDANT_TRANSMISSION`, `DISPERSION` shipped; `DN_PERFORMANCE`, `USER_DATA_CONGESTION`, `WLAN_PERFORMANCE` blocked on H1.1–H1.3 |
+| H1.1 — Pluggable `IDataSource` ingestion | [#23](https://github.com/cem8kaya/open5gs-nwdaf/issues/23) | **Partial**: OAM input from the NFs' Prometheus metrics endpoints (TS 28.552 names) landed 2026-09-29 (`oam_metrics_endpoints`); UE locations from the AMF's per-UE list, which put UE_MOBILITY on the 3GPP interfaces on 2026-09-30 (`amf_ue_info_endpoint`, I-12) · *adjusted for Rel-18 (§3a)*. Open5GS v2.8.0 implements no event-exposure service, so the SBI backend targets other cores; scraping stays the Open5GS path. Since 2026-10-01 advertisement follows the analytics' inputs and their sources (`NwdafDataSources`, COMPAT-01), the Open5GS workarounds are registered and tagged (COMPAT-02), and a nightly job checks them against a live core (COMPAT-03). Open: a standard event-exposure / TS 28.532 backend as further sources |
+| H1.2 — Slice awareness + `SLICE_LOAD_LEVEL` | [#24](https://github.com/cem8kaya/open5gs-nwdaf/issues/24) | **Partial**: SLICE_LOAD_LEVEL and NSI_LOAD_LEVEL on the 3GPP interfaces from the per-slice OAM counts (2026-09-29; load level per I-9). Open: NsiLoadExt, per-slice anomaly models · *adjusted for Rel-18 (§3a)* |
+| H1.3 — PFCP usage reporting | [#25](https://github.com/cem8kaya/open5gs-nwdaf/issues/25) | **On hold**: feasibility checked 2026-09-28 (§H1.3) — Open5GS reports only downlink volume per 100 MiB, to the SMF |
+| H1.4 — Rel-17/18 catalogue | [#26](https://github.com/cem8kaya/open5gs-nwdaf/issues/26) | **Partial**: `SM_CONGESTION`, `REDUNDANT_TRANSMISSION` (Rel-18 name `RED_TRANS_EXP`) and `DISPERSION` shipped on the operator API; `NETWORK_PERFORMANCE` (`NUM_OF_UE`, per area from the AMF's UE list; `SESS_SUCC_RATIO`) on the 3GPP interfaces since 2026-09-30 (I-11); `DN_PERFORMANCE`, `USER_DATA_CONGESTION` and `WLAN_PERFORMANCE` are blocked on H1.1–H1.3 · *adjusted for Rel-18 (§3a)* |
 | H1.5 — MOS / service-experience E-model | [#27](https://github.com/cem8kaya/open5gs-nwdaf/issues/27) | **Done** |
-| H1.6 — OpenAPI 3.0 + conformance in CI | [#28](https://github.com/cem8kaya/open5gs-nwdaf/issues/28) | **Done** |
+| H1.6 — OpenAPI 3.0 + conformance in CI | [#28](https://github.com/cem8kaya/open5gs-nwdaf/issues/28) | **Done** for the operator API · *extended for Rel-18: official-schema conformance (§3a)* |
+| H1.7 — 3GPP Nnwdaf SBI conformance (Rel-18) | — | **Done for the M1 scope**: 3GPP resources, official-schema validation, supported features, failure semantics, and NF_LOAD with subscriptions and notifications. Since then: SLICE_LOAD_LEVEL / NSI_LOAD_LEVEL (H1.2), THRESHOLD / ON_EVENT_DETECTION reporting (2026-09-30, I-10), and predictions of NF_LOAD and NSI_LOAD_LEVEL with a confidence (2026-10-01, I-13). Further IDs are added here as their inputs allow |
+| H1.8 — HTTP/2 SBI transport + compliance profile | — | **Done**: nghttp2 server and libcurl client, the rel18-sbi and dev-legacy profiles, CI over HTTP/2; validated against the Open5GS v2.8.0 NRF |
+| H1.9 — Truthful Rel-18 NRF profile, lifecycle, discovery | — | **Done**: truthful profile, NFRegister, heartbeat with `404` re-registration, NFDeregister, and NF instance IDs plus NF_LOAD `nfStatus` from NRF list/profile retrieval, all validated against the Open5GS v2.8.0 NRF. (NFDiscover was replaced on 2026-09-29: Open5GS NFs don't allow NWDAF, so the NRF hides them from it.) |
+| H1.10 — SBI security: mTLS, OAuth2 token validation, NRF client TLS | — | **Done**: mTLS on both listeners; OAuth 2.0 access-token validation per TS 33.501 §13.4.1 with pluggable key sources. Open5GS doesn't implement OAuth 2.0, so it stays off there. |
+| **M1 — Rel-18 supported-scope compliance gate** | — | **Passed 2026-09-28**. Scope: both Nnwdaf services with NF_LOAD, HTTP/2, the NRF lifecycle and discovery, mTLS and OAuth2. Widened since with SLICE_LOAD_LEVEL and NSI_LOAD_LEVEL (2026-09-29), NETWORK_PERFORMANCE and UE_MOBILITY (2026-09-30), each with its official-schema tests ([`3gpp-rel18-compliance.md`](3gpp-rel18-compliance.md)) |
+| QoL — test tooling and diagnostics | — | **Done** 2026-09-30: `tools/nwdaf-cli` (3GPP consumer, QOL-01), `tools/nwdaf-notify-sink` (notification consumer, QOL-01), `tools/nwdaf-fake-oam` (synthetic Open5GS metrics, QOL-02), and `rel18Analytics` in `/health` (what is advertised, and the configuration the rest lacks, QOL-03); `tools/nwdaf-local` with `config/nwdaf-local.yaml`, one command for the whole local set, whose `--check` runs in CI (QOL-04). SIGHUP reloads the analytics sources and capability settings and sends NFUpdate when the NF profile changes, from a reload thread rather than the signal handler (2026-10-01, QOL-05). Candidates: `--check-config` / `--version`, dashboard views for the Rel-18 analytics |
 | H2.x — MLOps platform | [#29](https://github.com/cem8kaya/open5gs-nwdaf/issues/29)–[#35](https://github.com/cem8kaya/open5gs-nwdaf/issues/35) | Not started |
 | H3.x — 6G readiness | [#36](https://github.com/cem8kaya/open5gs-nwdaf/issues/36)–[#41](https://github.com/cem8kaya/open5gs-nwdaf/issues/41) | Not started |
 
-**Against the H1 exit criteria:** analytics IDs 7 → **10** (target ≥11);
-OpenAPI-validated SBI ✅; slice-aware ✗; per-UE PFCP series ✗; SBI-mode
-ingestion ✗. H1.2 and H1.3 are the remaining blockers, and are the plan's own
-#1 and #2 backlog items.
+**Against the H1 exit criteria:**
+
+| Criterion | Status |
+|---|---|
+| Analytics IDs | 7 → **10** on the operator API; **5** in Rel-18 form on the 3GPP interfaces (target ≥11) |
+| OpenAPI-validated SBI | ✅ (operator API; the 3GPP interfaces against the official schemas) |
+| Slice-aware | Partial: slice and NSI load level from the per-slice OAM counts; the other analytics are network-wide |
+| Per-UE PFCP series | ✗ |
+| SBI-mode ingestion | ✗ |
+| Rel-18 supported-scope gate (M1) | ✓ |
+
+H1.2 and H1.3 are the plan's own #1 and #2 backlog items. **M1 is sequenced
+before them** (see §3a).
+
+**Rel-18 compliance update (2026-09-28).** A Rel-17 → Rel-18 gap analysis was
+run against the frozen baseline in [`frozen-standards.md`](frozen-standards.md).
+Its results are tracked in [`3gpp-rel18-compliance.md`](3gpp-rel18-compliance.md).
+
+It found that the SBI claimed as "TS 29.520-aligned" is a custom API:
+- **Paths and methods:** the analytics operation is a `POST`, where the spec
+  defines a `GET`; the subscription resource is on a non-3GPP path.
+- **Bodies:** custom request, response and notification bodies instead of the
+  TS 29.520 data types.
+- **Transport:** HTTP/1.1, where TS 29.500 requires HTTP/2.
+- **Security:** mTLS and OAuth2 token validation are not wired up.
+
+This work was **missing from the roadmap**. It is added as H1.7–H1.10, closed by
+milestone M1. Existing items are adjusted, not replaced (§3a). Items in H2 and H3
+that relate to Rel-18 but are optional stay where they are and come after M1.
 
 **Correction applied 2026-08-23:** the H1.4 table below originally paired the
 `SM_CONGESTION` analytics ID with §6.8. These are two distinct 3GPP analytics —
-`SM_CONGESTION` is §6.16 (session-management congestion control experience)
-while §6.8 is `USER_DATA_CONGESTION` (user-plane congestion by location). The
-implementation follows §6.16, which is what the available SMF event data
-supports; `USER_DATA_CONGESTION` is now listed separately as an open item.
+`SM_CONGESTION` is session-management congestion control experience
+while §6.8 is `USER_DATA_CONGESTION` (user-plane congestion by location).
+`USER_DATA_CONGESTION` is now listed separately as an open item.
+
+**Correction applied 2026-09-28:** checked against TS 23.288 V18.13.0,
+session-management congestion control experience (SMCCE) is **§6.12**, not
+§6.16, and redundant transmission experience is **§6.13**, not §6.12. §6.12
+measures NAS SM rejects with back-off timers under DNN/S-NSSAI congestion
+control. The Open5GS v2.8.0 SMF applies no such control, so the shipped
+`SM_CONGESTION` is an operator-API proxy (failure ratio + NF load), not the
+§6.12 analytics.
 
 ---
 
 ## 2. Current-state assessment
+
+> This is the v1.1.0 baseline, written before the Rel-18 work. The current status is in §1a.
 
 ### 2.1 Strengths (keep and build on)
 
@@ -96,6 +136,8 @@ The single biggest realism gap is that collection is log scraping. Introduce a p
 - **Backend A (keep):** the current journald/procfs collector — the zero-friction Open5GS default.
 - **Backend B (new):** an **event-exposure consumer** that subscribes to `Namf_EventExposure`, `Nsmf_EventExposure`, and `Nupf`/`N4 PFCP` usage reports, plus **OAM Management Services (MnS)** performance measurements (TS 28.532/28.550). This is what a production NWDAF actually consumes and it unlocks per-session data (see H1.3).
 
+**Landed 2026-09-29 — OAM input from Open5GS metrics endpoints.** Open5GS v2.8.0 NFs serve TS 28.552-named measurements on a Prometheus endpoint (on by default), including per-slice counts: `fivegs_amffunction_rm_registeredsubnbr{snssai}` and `fivegs_smffunction_sm_sessionnbr{snssai}`. The collector scrapes each `oam_metrics_endpoints` entry every collection interval and keeps a bounded history of successful scrapes (`NwdafCollector::getOamHistory`). TS 23.288 V18.13.0 lists these per-slice TS 28.552 counts as OAM input for slice load (Table 6.3.2A-1), so this is the input for H1.2.
+
 *Deliverable:* `include/nwdaf_datasource.hpp` abstraction; config switch `collection_mode: [scrape|sbi]`; feature parity tests via the existing mock core.
 
 ### H1.2 — Slice awareness end-to-end (`SLICE_LOAD_LEVEL`, §6.3) **[TE][DA]**
@@ -107,6 +149,8 @@ Thread **S-NSSAI** (SST/SD) through the data model, features, and API:
 
 *Why it matters:* slicing is the defining SA feature; slice-level SLA assurance is the top operator NWDAF use case.
 
+**Landed 2026-09-29 — slice load level on the 3GPP interfaces.** SLICE_LOAD_LEVEL (`LOAD_LEVEL_INFORMATION` on Nnwdaf_AnalyticsInfo) and NSI_LOAD_LEVEL at S-NSSAI level, statistics only, from the per-slice AMF/SMF counts of the H1.1 OAM input. TS 29.520 fixes `loadLevelInformation` to 0–100 but leaves its meaning open, so the value follows the NSAC convention (interpretation I-9): the higher of UE and PDU-session occupancy against an operator-configured `slice_capacity`. Advertised only when that is configured. THRESHOLD reporting landed 2026-09-30 (H1.7, I-10). Still open: NsiLoadExt (`numOfUes`, `numOfPduSess`) and the per-slice anomaly models above. The data-model threading (`snssai` on events and samples) is no longer needed for these IDs.
+
 ### H1.3 — Unblock per-UE / per-session analytics via PFCP usage reporting **[TE][DA]**
 `gtp5g` blocks user-space capture, but the **UPF already produces per-PDR/URR volume counters over N4 (PFCP Usage Reports)**. Consume those instead of `/sys/class/net`:
 
@@ -114,6 +158,15 @@ Thread **S-NSSAI** (SST/SD) through the data model, features, and API:
 - Replaces the honest-but-limiting "per-UE throughput not available" notes in `qosSustainability` and `abnormalBehaviour` with real per-UE series.
 
 This single change upgrades three analytics (`UE_COMMUNICATION`, `QoS_SUSTAINABILITY`, `SERVICE_EXPERIENCE`) from network-wide estimates to per-subscriber truth.
+
+**Feasibility (2026-09-28, Open5GS v2.8.0 source).** The premise is weaker than assumed above:
+
+- The SMF installs one URR per QoS flow: volume measurement, a 100 MiB total-volume threshold, on the **downlink PDR only**. Reports arrive per 100 MiB of downlink traffic and once at session deletion. There is no uplink, time-based or periodic measurement.
+- The reports go only to the SMF, which keeps the volumes for Gy charging and neither logs nor exposes them. The NWDAF is not a PFCP peer, so the only way to observe them is passive capture of N4 (UDP 8805), which needs `CAP_NET_RAW` and a vantage point on the N4 path, and fails if N4 is protected with NDS/IP.
+- Correlation is available: the Session Establishment Request carries the PFCP User ID IE (IMSI), and the PDRs carry the UE IP.
+- The standard Rel-18 source (Nupf_EventExposure, TS 29.564) is not implemented by Open5GS.
+
+At this granularity the data can't support `UE_COMMUNICATION` (§6.7.3 needs per-communication duration and traffic characterization) or observed `SERVICE_EXPERIENCE` (§6.4 needs AF service data). It can give per-SUPI downlink session volume on the operator API. Status: **on hold**, pending a decision on passive N4 capture.
 
 ### H1.4 — Complete the Rel-17/18 analytics catalogue **[TE]** — 🟡 partial (3 of 6 in v1.1.0)
 Prioritized by operator value:
@@ -123,9 +176,9 @@ Prioritized by operator value:
 | `SLICE_LOAD_LEVEL` | §6.3 | M | See H1.2 |
 | `DN_PERFORMANCE` | §6.14 | M | Needs AF/edge input (`Naf_EventExposure`) |
 | `DISPERSION` | §6.10 | M | Data volume/session dispersion — pure analytics on existing series |
-| `SM_CONGESTION` | §6.16 | S | SM congestion control experience — reuses SMF events + NF-load features |
+| `SM_CONGESTION` | §6.12 | S | SM congestion control experience — operator-API proxy only; Open5GS applies no SM congestion control |
 | `USER_DATA_CONGESTION` | §6.8 | M | Distinct from the above; needs per-location (TA/cell) input |
-| `REDUNDANT_TRANSMISSION` | §6.12 | S | URLLC use case |
+| `REDUNDANT_TRANSMISSION` | §6.13 | S | URLLC use case |
 | `WLAN_PERFORMANCE` | §6.11 | L | Optional / N3IWF-dependent |
 
 ### H1.5 — MOS/service-experience model upgrade **[DA]** — ✅ delivered in v1.1.0
@@ -134,7 +187,92 @@ Replace the static DL-throughput ladder in `serviceExperience()` with an **ITU-T
 ### H1.6 — OpenAPI 3.0 + conformance **[TE]** — ✅ delivered in v1.1.0
 Publish the SBI from the TS 29.520 YAML (already on the roadmap) and add a **contract test** in CI that validates responses against the schema. This is the cheapest credibility win for external NF consumers.
 
-**H1 exit criteria:** slice-aware analytics live; per-UE series from PFCP; ≥11 analytics IDs; OpenAPI-validated SBI; SBI-mode ingestion optional.
+### 3a. Rel-18 compliance items (added 2026-09-28)
+
+These items come from the Rel-18 gap analysis in
+[`3gpp-rel18-compliance.md`](3gpp-rel18-compliance.md), measured against the
+frozen baseline in [`frozen-standards.md`](frozen-standards.md). The target claim
+is **"Release 18 compliant for the supported scope"**. It may be made only when
+M1 passes.
+
+**Adjustments to existing items:**
+
+- **H1.1:** name the Rel-18 input events that each blocked analytics ID needs.
+  For example, `UeMobility.locInfos` needs Namf_EventExposure `LOCATION_REPORT`.
+  Landing H1.1 moves `UE_MOBILITY` into the advertised set.
+- **H1.2:** align with the Rel-18 `SliceLoadLevelInformation` data type, the
+  `AnalyticsSubset` values (`NUM_OF_UE_REG`, `NUM_OF_PDU_SESS_ESTBL`,
+  `RES_USAGE`, …) and the `EventFilter.snssais` / `anySlice` filters.
+- **H1.4:**
+  - Correct the ID spellings to the Rel-18 `NwdafEvent` enum:
+    `QOS_SUSTAINABILITY` (not `QoS_SUSTAINABILITY`) and `RED_TRANS_EXP` (not
+    `REDUNDANT_TRANSMISSION`). The legacy spellings stay accepted as input
+    aliases on the operator API only.
+  - Re-verify the TS 23.288 clause numbers against V18.13.0.
+  - Add the six new Rel-18 IDs (`PDU_SESSION_TRAFFIC`, `E2E_DATA_VOL_TRANS_TIME`,
+    `MOVEMENT_BEHAVIOUR`, `LOC_ACCURACY`, `RELATIVE_PROXIMITY`,
+    `PFD_DETERMINATION`) as optional.
+  - Mark `NSI_LOAD_LEVEL` out of scope.
+- **H1.6:** validate the 3GPP-facing endpoints against the **official** Rel-18
+  OpenAPI artifacts at the pinned commit, not only against this repository's own
+  document.
+
+**New items:**
+
+- **H1.7 — 3GPP Nnwdaf SBI conformance.** Serve the specification's
+  `Nnwdaf_AnalyticsInfo` (`GET /nnwdaf-analyticsinfo/v1/analytics`) and
+  `Nnwdaf_EventsSubscription` (`/nnwdaf-eventssubscription/v1/subscriptions`:
+  `POST` with `Location`, `PUT`, `DELETE`, and notifications) alongside the
+  unchanged operator API. It also covers:
+  - An explicit analytics-ID catalogue. The advertised set is a subset of the
+    implemented set, which is a subset of the known Rel-18 enum.
+    Advertisement depends on implemented and configured capability, never on
+    transient data availability.
+  - A 3GPP output adapter for each advertised ID.
+  - Request validation that checks the official schema first, then the
+    specification prose, then what this NWDAF implements. There is no custom
+    whitelist stricter than Rel-18.
+  - Operation-specific failure semantics: `204` or `ProblemDetails` for
+    AnalyticsInfo, `failEventReports` for subscriptions, `failNotifyCode` for
+    notifications.
+  - Real `supportedFeatures` negotiation.
+  - `ProblemDetails` with application causes.
+  - The `3gpp-Sbi-Callback` header.
+- **H1.8 — HTTP/2 SBI transport and compliance profile.** An nghttp2 server and
+  a libcurl HTTP/2 client behind `NWDAF_USE_HTTP2`. Building with HTTP/2 gives
+  the `rel18-sbi` profile, which is eligible for the claim. Building without it
+  gives the `dev-legacy` profile, which is explicitly transport non-compliant.
+  The main CI conformance jobs run over HTTP/2.
+- **H1.9 — Truthful Rel-18 NRF profile, lifecycle and discovery.**
+  - Use `nfServiceList` and advertise both services.
+  - Derive `scheme` from the TLS setting.
+  - Populate `nwdafInfo` only with capabilities that are actually supported.
+  - Deregister on shutdown, and re-register when a heartbeat gets 404.
+  - Send an explicit NFUpdate when a genuine capability change alters the
+    advertised set.
+  - Resolve NF instance IDs from the NRF. Implemented with NFListRetrieval
+    and NFProfileRetrieval, not `Nnrf_NFDiscovery`: the NRF filters NFDiscover
+    by `allowedNfTypes`, and no Open5GS NF allows NWDAF. The same polls give
+    NF_LOAD `nfStatus` (TS 23.288 §6.5.2: NF status from the NRF).
+- **H1.10 — SBI security.**
+  - Wire up mTLS.
+  - Validate OAuth2 access tokens per TS 33.501 and TS 29.510. The standards
+    logic is kept separate from the deployment mechanism: the initial Open5GS
+    key source is a configured NRF public-key file.
+  - Verify the server certificate in the NRF client.
+
+**M1 — Rel-18 supported-scope compliance gate.** M1 closes H1.7–H1.10 together
+with the adjusted H1.4 and H1.6. Optional work waits until M1 passes: H1.2
+`SLICE_LOAD_LEVEL`, moving IDs into the advertised set through H1.1 and H1.3,
+threshold notifications, and the H2 and H3 items.
+
+**H1 exit criteria:**
+- Slice-aware analytics live.
+- Per-UE series from PFCP.
+- ≥11 analytics IDs.
+- OpenAPI-validated SBI.
+- SBI-mode ingestion optional.
+- **M1 passed.**
 
 ---
 
@@ -162,7 +300,7 @@ Add a monitor that runs on the collection cadence:
 - **Auto-retrain trigger:** replace the purely manual `POST /train` with a drift-or-schedule trigger (keep manual as override). Emit a Prometheus `nwdaf_model_drift_psi` gauge.
 
 ### H2.4 — Seasonality-aware forecasting **[DA]**
-EWMA has no notion of daily/weekly traffic cycles. Add a **Holt-Winters (triple-exponential) forecaster** — still pure C++, still dependency-light — for `NF_LOAD` and `QoS_SUSTAINABILITY`. Optionally add an **ONNX Runtime** inference path (build-flag-gated, degrades gracefully like the other optional deps) so externally-trained GRU/LSTM/Transformer models can be dropped in without a Python runtime at serve time.
+EWMA has no notion of daily/weekly traffic cycles. Holt's linear-trend forecaster (`src/ml/holt_forecaster.cpp`) already serves the 3GPP predictions (I-13), over the short collected history; extend it to a **Holt-Winters (triple-exponential) forecaster**, still pure C++ and dependency-light, with a seasonal term for `NF_LOAD` and `QoS_SUSTAINABILITY` once ADRF-length history (H2.5) exists. Optionally add an **ONNX Runtime** inference path (build-flag-gated, degrades gracefully like the other optional deps) so externally-trained GRU/LSTM/Transformer models can be dropped in without a Python runtime at serve time.
 
 ### H2.5 — ADRF + data lake / feature store **[DA]**
 - Implement **Parquet export** (roadmap item) → an **Analytics Data Repository Function (ADRF, Rel-17)** so historical data survives beyond the 360-sample ring and can feed offline training.

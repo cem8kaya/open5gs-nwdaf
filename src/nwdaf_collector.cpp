@@ -1,4 +1,5 @@
 #include "nwdaf_collector.hpp"
+#include <httplib.h>
 #include <spdlog/spdlog.h>
 #include <fstream>
 #include <sstream>
@@ -35,9 +36,13 @@ static std::string nowISO() {
 
 NwdafCollector::NwdafCollector(const NwdafConfig& config)
     : config_(config),
+      ue_locations_(std::make_shared<NwdafUeLocationTracker>(
+          std::chrono::seconds(config.ue_location_history_seconds))),
       dl_ewma_(config.ewma_alpha),
       ul_ewma_(config.ewma_alpha)
 {
+    ue_info_source_.nf_type  = "AMF";
+    ue_info_source_.endpoint = config.amf_ue_info_endpoint;
     initMongo();
 #ifdef NWDAF_HAS_SQLITE
     initHistoryDb();  // PROD-01
@@ -64,6 +69,21 @@ void NwdafCollector::initMongo() {
         spdlog::warn("MongoDB init failed: {} — subscriber count will return 0", e.what());
     }
 #endif
+}
+
+// BUG-07: the events whose raw line was not in the previous read; `seen`
+// becomes this read's lines.
+template <typename Event>
+std::vector<Event> NwdafCollector::freshEvents(std::vector<Event> events,
+                                               std::unordered_set<std::string>& seen) {
+    std::unordered_set<std::string> now;
+    std::vector<Event> fresh;
+    for (auto& e : events) {
+        now.insert(e.raw_line);
+        if (!seen.count(e.raw_line)) fresh.push_back(std::move(e));
+    }
+    seen = std::move(now);
+    return fresh;
 }
 
 // ── journald reading ─────────────────────────────────────────────────────────
@@ -178,6 +198,8 @@ double NwdafCollector::computeCpuPct(int pid) {
 }
 
 // ── /sys/class/net helpers ────────────────────────────────────────────────────
+// O5GS-06: the Open5GS UPF's own N3 and per-QFI counters are compiled out, so
+// throughput comes from the tunnel interfaces.
 
 std::pair<uint64_t,uint64_t> NwdafCollector::readNetStats(const std::string& iface) {
     auto readFile = [](const std::string& path) -> uint64_t {
@@ -212,12 +234,19 @@ std::vector<AmfEvent> NwdafCollector::collectAmfEvents() {
         ev.raw_line = line;
         ev.timestamp_iso = nowISO();
 
-        if (line.find("Registration") != std::string::npos ||
-            line.find("registration") != std::string::npos)
-            ev.event_type = "REGISTRATION";
-        else if (line.find("Deregistration") != std::string::npos ||
-                 line.find("deregistration") != std::string::npos)
+        // BUG-06: "Deregistration" contains "registration", so it is tested
+        // first. Open5GS v2.8.0 logs "Registration request" (no SUPI) and then
+        // "[imsi-…] Registration complete" for one registration: the request
+        // is skipped so each registration counts once.
+        if (line.find("Deregistration") != std::string::npos ||
+            line.find("deregistration") != std::string::npos ||
+            line.find("De-registration") != std::string::npos)
             ev.event_type = "DEREGISTRATION";
+        else if (line.find("Registration request") != std::string::npos)
+            continue;
+        else if (line.find("Registration") != std::string::npos ||
+                 line.find("registration") != std::string::npos)
+            ev.event_type = "REGISTRATION";
         else if (line.find("Authentication") != std::string::npos &&
                  line.find("success") != std::string::npos)
             ev.event_type = "AUTH_SUCCESS";
@@ -269,7 +298,18 @@ std::vector<SmfEvent> NwdafCollector::collectSmfEvents() {
         // must precede PDU_ESTABLISHED — a "PDU Session Establishment Reject"
         // line contains "PDU Session Establishment" and would otherwise be
         // miscounted as a successful establishment.
-        if (line.find("Establishment Reject") != std::string::npos ||
+        // BUG-06: Open5GS v2.8.0 logs a session as "UE SUPI[imsi-…] DNN[…]
+        // IPv4[…]" when it is up (src/smf/npcf-handler.c) and "Removed
+        // Session: UE IMSI:[imsi-…] DNN:[…]" when it goes (src/smf/context.c),
+        // followed by a SUPI-less "[Removed] Number of SMF-Sessions" summary,
+        // which is skipped so a release counts once.
+        if (line.find("Number of SMF-") != std::string::npos)
+            continue;
+        if (line.find("Removed Session:") != std::string::npos)
+            ev.event_type = "PDU_RELEASED";
+        else if (line.find("UE SUPI[") != std::string::npos && line.find("DNN[") != std::string::npos)
+            ev.event_type = "PDU_ESTABLISHED";
+        else if (line.find("Establishment Reject") != std::string::npos ||
             line.find("establishment reject") != std::string::npos ||
             line.find("[Rejected]") != std::string::npos ||
             line.find("Insufficient resources") != std::string::npos ||
@@ -437,21 +477,146 @@ int NwdafCollector::querySubscriberCountFromMongo() {
     }
 #endif
     // Fallback: query via mongosh — works even when libmongocxx is not compiled in.
-    FILE* fp = popen(
-        "mongosh --quiet open5gs --eval 'db.subscribers.countDocuments({})' 2>/dev/null",
-        "r");
-    if (!fp) return 0;
-    char buf[32] = {};
-    int count = 0;
-    if (fgets(buf, sizeof(buf), fp)) {
-        try { count = std::stoi(std::string(buf)); } catch (...) {}
+    // BUG-06: the configured URI and database (they are single-quoted for the
+    // shell, so a value containing a quote is refused), and a writable HOME:
+    // mongosh creates ~/.mongodb and prints a warning first when it cannot.
+    const std::string target = config_.mongodb_uri + "/" + config_.mongodb_db;
+    if (target.find('\'') != std::string::npos) {
+        spdlog::warn("mongodb_uri/mongodb_db contain a quote; subscriber count disabled");
+        return 0;
     }
+    const std::string cmd = "HOME=\"${TMPDIR:-/tmp}\" mongosh --quiet '" + target +
+                            "' --eval 'db.subscribers.countDocuments({})' 2>/dev/null";
+    FILE* fp = popen(cmd.c_str(), "r");
+    if (!fp) return 0;
+    std::string output;
+    char buf[256];
+    while (fgets(buf, sizeof(buf), fp)) output += buf;
     pclose(fp);
+    return parseCountOutput(output);
+}
+
+int NwdafCollector::parseCountOutput(const std::string& output) {
+    // The count is the last line that is a plain number; anything else
+    // (warnings, banners) is ignored.
+    int count = 0;
+    std::istringstream in(output);
+    for (std::string line; std::getline(in, line);) {
+        const auto b = line.find_first_not_of(" \t\r");
+        const auto e = line.find_last_not_of(" \t\r");
+        if (b == std::string::npos) continue;
+        const std::string t = line.substr(b, e - b + 1);
+        if (!t.empty() && std::all_of(t.begin(), t.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+            try { count = std::stoi(t); } catch (...) {}
+        }
+    }
     return count;
 }
 
 int NwdafCollector::getSubscriberCount() {
     return querySubscriberCountFromMongo();
+}
+
+// ── H1.1: Prometheus metrics endpoints (OAM input) ───────────────────────────
+
+std::optional<std::string> NwdafCollector::readOamMetrics(const std::string& url) {
+    // "scheme://host[:port]" for the client, the rest as the path.
+    const size_t authority = url.find("://");
+    if (authority == std::string::npos) return std::nullopt;
+    const size_t slash = url.find('/', authority + 3);
+    const std::string base = url.substr(0, slash);
+    const std::string path = slash == std::string::npos ? "/" : url.substr(slash);
+    httplib::Client cli(base);
+    if (!cli.is_valid()) return std::nullopt;
+    cli.set_connection_timeout(2);
+    cli.set_read_timeout(3);
+    auto res = cli.Get(path);
+    if (!res || res->status != 200) return std::nullopt;
+    return res->body;
+}
+
+std::vector<NwdafOamSource> NwdafCollector::collectOamMetrics() {
+    std::map<std::string, std::string> endpoints;   // QOL-05: may change on reload
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        endpoints = config_.oam_metrics_endpoints;
+    }
+    std::vector<NwdafOamSource> out;
+    for (const auto& [type, url] : endpoints) {
+        NwdafOamSource src;
+        src.nf_type  = type;
+        src.endpoint = url;
+        if (auto body = readOamMetrics(url)) {
+            src.up           = true;
+            src.last_success = std::chrono::system_clock::now();
+            src.samples      = NwdafPrometheusText::parse(*body);
+            src.count        = src.samples.size();
+        } else {
+            spdlog::debug("H1.1: metrics endpoint of {} unreachable ({})", type, url);
+        }
+        out.push_back(std::move(src));
+    }
+    return out;
+}
+
+bool NwdafCollector::collectUeLocations() {
+    std::string url;   // QOL-05: may change on reload
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        url = config_.amf_ue_info_endpoint;
+    }
+    if (url.empty()) return false;
+    // I-12: one poll is every page (at most 100 UEs each); a failed page
+    // leaves the trajectories as they were rather than end every stay.
+    const std::string sep = url.find('?') == std::string::npos ? "?" : "&";
+    std::vector<NwdafUeInfoItem> items;
+    bool ok = true;
+    for (int page = 0; page < 1000; ++page) {
+        const auto body = readOamMetrics(url + sep + "page=" + std::to_string(page) + "&page_size=100");
+        bool has_next = false;
+        auto parsed = body ? NwdafUeLocationTracker::parsePage(*body, has_next) : std::nullopt;
+        if (!parsed) { ok = false; break; }
+        items.insert(items.end(), parsed->begin(), parsed->end());
+        if (!has_next) break;
+    }
+    const auto now = std::chrono::system_clock::now();
+    if (ok) ue_locations_->observe(now, items);
+    else spdlog::debug("H1.1: AMF /ue-info unreachable or not a UE list ({})", url);
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (url != config_.amf_ue_info_endpoint) return ok;   // reloaded meanwhile
+    ue_info_source_.up = ok;
+    if (ok) {
+        ue_info_source_.last_success = now;
+        ue_info_source_.count = items.size();
+    }
+    return ok;
+}
+
+std::vector<NwdafOamSource> NwdafCollector::getOamSources() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    std::vector<NwdafOamSource> out;
+    for (const auto& [type, url] : config_.oam_metrics_endpoints) {
+        const auto it = oam_sources_.find(type);
+        if (it != oam_sources_.end()) { out.push_back(it->second); continue; }
+        NwdafOamSource never;   // not scraped yet
+        never.nf_type  = type;
+        never.endpoint = url;
+        out.push_back(never);
+    }
+    if (!config_.amf_ue_info_endpoint.empty()) out.push_back(ue_info_source_);
+    return out;
+}
+
+std::vector<NwdafNfLoadScrape> NwdafCollector::getNfLoadHistory() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return {nf_history_.begin(), nf_history_.end()};
+}
+
+std::vector<NwdafOamScrape> NwdafCollector::getOamHistory(const std::string& nf_type) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    const auto it = oam_history_.find(nf_type);
+    if (it == oam_history_.end()) return {};
+    return {it->second.begin(), it->second.end()};
 }
 
 // ── PROD-01: SQLite throughput history persistence ────────────────────────────
@@ -566,9 +731,14 @@ void NwdafCollector::bgLoop() {
     while (running_) {
         try {
             auto tp = collectUPFThroughput();
-            auto amf = collectAmfEvents();
-            auto smf = collectSmfEvents();
+            // BUG-07: each tick re-reads the journal tail, so drop the events
+            // whose line was already read on the previous tick. Open5GS lines
+            // carry millisecond timestamps: a repeat is the same event.
+            auto amf = freshEvents(collectAmfEvents(), seen_amf_lines_);
+            auto smf = freshEvents(collectSmfEvents(), seen_smf_lines_);
             auto nf  = collectNfLoad();
+            auto oam = collectOamMetrics();
+            collectUeLocations();   // H1.1: the tracker has its own lock
 
             {
                 std::lock_guard<std::mutex> lk(mutex_);
@@ -592,6 +762,23 @@ void NwdafCollector::bgLoop() {
                     }
                 }
                 nf_metrics_ = nf;
+                nf_history_.push_back({std::chrono::system_clock::now(), nf});
+                while ((int)nf_history_.size() > config_.throughput_history_size) nf_history_.pop_front();
+                // H1.1: a failed scrape keeps the last samples, marked down;
+                // only successful scrapes enter the history.
+                for (auto& src : oam) {
+                    NwdafOamSource& cur = oam_sources_[src.nf_type];
+                    if (!src.up) {
+                        cur.nf_type  = src.nf_type;
+                        cur.endpoint = src.endpoint;
+                        cur.up       = false;
+                        continue;
+                    }
+                    auto& hist = oam_history_[src.nf_type];
+                    hist.push_back({src.last_success, src.samples});
+                    while ((int)hist.size() > config_.throughput_history_size) hist.pop_front();
+                    cur = std::move(src);
+                }
                 // BUG-02: update EWMA exactly once per collection interval here,
                 // never in the analytics read path.
                 dl_ewma_.update(tp.total_dl_kbps);
@@ -617,6 +804,18 @@ void NwdafCollector::updateConfig(int collection_interval_seconds, double ewma_a
     std::lock_guard<std::mutex> lk(mutex_);
     dl_ewma_.setAlpha(ewma_alpha);
     ul_ewma_.setAlpha(ewma_alpha);
+}
+
+void NwdafCollector::updateSources(const std::map<std::string, std::string>& oam_metrics_endpoints,
+                                   const std::string& amf_ue_info_endpoint) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    config_.oam_metrics_endpoints = oam_metrics_endpoints;
+    if (amf_ue_info_endpoint != config_.amf_ue_info_endpoint) {
+        config_.amf_ue_info_endpoint = amf_ue_info_endpoint;
+        ue_info_source_ = NwdafOamSource{};   // not polled yet
+        ue_info_source_.nf_type  = "AMF";
+        ue_info_source_.endpoint = amf_ue_info_endpoint;
+    }
 }
 
 // ── BUG-02: EWMA prediction accessors ────────────────────────────────────────

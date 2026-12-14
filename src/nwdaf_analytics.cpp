@@ -8,14 +8,6 @@
 #include <filesystem>
 #include <unistd.h>
 
-const std::set<std::string> NwdafAnalyticsEngine::VALID_ANALYTICS_IDS = {
-    "NF_LOAD", "UE_MOBILITY", "UE_COMMUNICATION",
-    "ABNORMAL_BEHAVIOUR", "QoS_SUSTAINABILITY",
-    "SERVICE_EXPERIENCE", "NETWORK_PERFORMANCE",
-    // H1.4 — Rel-17/18 catalogue completion
-    "SM_CONGESTION", "REDUNDANT_TRANSMISSION", "DISPERSION"
-};
-
 NwdafAnalyticsEngine::NwdafAnalyticsEngine(NwdafCollector& collector,
                                            const NwdafConfig& config)
     : collector_(collector),
@@ -165,6 +157,22 @@ std::vector<NfMetric> NwdafAnalyticsEngine::getCurrentNfMetrics() const {
     return collector_.getCachedNfMetrics();
 }
 
+std::vector<NwdafOamSource> NwdafAnalyticsEngine::getOamSources() const {
+    return collector_.getOamSources();
+}
+
+std::vector<NwdafOamScrape> NwdafAnalyticsEngine::getOamHistory(const std::string& nf_type) const {
+    return collector_.getOamHistory(nf_type);
+}
+
+std::vector<NwdafNfLoadScrape> NwdafAnalyticsEngine::getNfLoadHistory() const {
+    return collector_.getNfLoadHistory();
+}
+
+std::shared_ptr<const NwdafUeLocationTracker> NwdafAnalyticsEngine::getUeLocations() const {
+    return collector_.ueLocations();
+}
+
 // PROD-04: hot-reload — update contamination; takes effect on the next retrain()
 void NwdafAnalyticsEngine::updateConfig(double anomaly_contamination) {
     config_.anomaly_contamination = anomaly_contamination;
@@ -273,12 +281,12 @@ json NwdafAnalyticsEngine::compute(const std::string& analytics_id,
     if (analytics_id == "UE_MOBILITY")         return ueMobility(supi, start_ts, end_ts);
     if (analytics_id == "UE_COMMUNICATION")    return ueCommunication(supi, start_ts, end_ts);
     if (analytics_id == "ABNORMAL_BEHAVIOUR")  return abnormalBehaviour(supi, start_ts, end_ts);
-    if (analytics_id == "QoS_SUSTAINABILITY")  return qosSustainability(supi, start_ts, end_ts);
+    if (analytics_id == "QOS_SUSTAINABILITY")  return qosSustainability(supi, start_ts, end_ts);
     if (analytics_id == "SERVICE_EXPERIENCE")  return serviceExperience(supi, start_ts, end_ts);
     if (analytics_id == "NETWORK_PERFORMANCE") return networkPerformance(supi, start_ts, end_ts);
     // H1.4
     if (analytics_id == "SM_CONGESTION")          return smCongestion(supi, start_ts, end_ts);
-    if (analytics_id == "REDUNDANT_TRANSMISSION") return redundantTransmission(supi, start_ts, end_ts);
+    if (analytics_id == "RED_TRANS_EXP")          return redundantTransmission(supi, start_ts, end_ts);
     if (analytics_id == "DISPERSION")             return dispersion(supi, start_ts, end_ts);
     throw std::invalid_argument("Unknown analyticsId: " + analytics_id);
 }
@@ -558,7 +566,7 @@ json NwdafAnalyticsEngine::abnormalBehaviour(const std::string& supi,
     };
 }
 
-// ── QoS_SUSTAINABILITY ────────────────────────────────────────────────────────
+// ── QOS_SUSTAINABILITY ────────────────────────────────────────────────────────
 
 json NwdafAnalyticsEngine::qosSustainability(const std::string& supi,
                                               const std::string& start_ts,
@@ -589,7 +597,7 @@ json NwdafAnalyticsEngine::qosSustainability(const std::string& supi,
     std::string sustainability = pred_dl > 5.0 ? "SUSTAINABLE" : "UNSUSTAINABLE";
 
     json result = {
-        {"analyticsId",   "QoS_SUSTAINABILITY"},
+        {"analyticsId",   "QOS_SUSTAINABILITY"},
         {"ts",            nowISO()},
         {"currentDlKbps", cur_dl},
         {"currentUlKbps", cur_ul},
@@ -768,15 +776,14 @@ std::string bandOf(double v, double low, double high) {
 }
 }  // namespace
 
-// ── SM_CONGESTION (TS 23.288 §6.16 — SM congestion control experience) ───────
+// ── SM_CONGESTION (TS 23.288 V18.13.0 §6.12 — SM congestion control experience)
 //
-// NOTE ON SCOPE: the enhancement plan's H1.4 table pairs the `SM_CONGESTION`
-// analytics ID with §6.8, but §6.8 is `USER_DATA_CONGESTION` — a distinct
-// analytic keyed on user-plane congestion at a location. `SM_CONGESTION` is
-// §6.16 and is about session-management congestion control (establishment
-// rejects, back-off). This implementation follows §6.16, which is what the
-// available SMF event data actually supports; `USER_DATA_CONGESTION` remains
-// an open catalogue item because it needs per-location (TA/cell) input.
+// NOTE ON SCOPE: `SM_CONGESTION` is §6.12, not §6.8 (`USER_DATA_CONGESTION`,
+// user-plane congestion at a location, still an open catalogue item).
+// §6.12 measures NAS SM rejects with back-off timers under DNN/S-NSSAI
+// congestion control. The Open5GS SMF applies no such control, so this is an
+// operator-API proxy built from session failures and NF load; it is not
+// served on the 3GPP interfaces (compliance doc §4).
 
 json NwdafAnalyticsEngine::smCongestion(const std::string& supi,
                                          const std::string& start_ts,
@@ -819,7 +826,7 @@ json NwdafAnalyticsEngine::smCongestion(const std::string& supi,
     else if (failure_ratio >= 5.0  || cp_load >= 60.0 || upf_load >= 60.0) level = "MEDIUM";
     else if (failure_ratio > 0.0   || cp_load >= 40.0 || upf_load >= 40.0) level = "LOW";
 
-    // TS 23.288 §6.16 smcceUeList — UEs bucketed by the congestion they saw.
+    // TS 23.288 §6.12 smcceUeList — UEs bucketed by the congestion they saw.
     json high_ues = json::array(), med_ues = json::array(), low_ues = json::array();
     for (const auto& [ue, counts] : per_ue) {
         int ue_attempts = counts.first, ue_failures = counts.second;
@@ -864,7 +871,7 @@ json NwdafAnalyticsEngine::smCongestion(const std::string& supi,
     return result;
 }
 
-// ── REDUNDANT_TRANSMISSION (TS 23.288 §6.12 — RED_TRANS_EXP) ─────────────────
+// ── RED_TRANS_EXP (TS 23.288 V18.13.0 §6.13 — redundant transmission experience)
 
 json NwdafAnalyticsEngine::redundantTransmission(const std::string& supi,
                                                   const std::string& start_ts,
@@ -874,7 +881,7 @@ json NwdafAnalyticsEngine::redundantTransmission(const std::string& supi,
 
     if (n < 2) {
         json r = {
-            {"analyticsId", "REDUNDANT_TRANSMISSION"},
+            {"analyticsId", "RED_TRANS_EXP"},
             {"ts",          nowISO()},
             {"reason",      "INSUFFICIENT_DATA"},
             {"dataPoints",  n},
@@ -912,7 +919,7 @@ json NwdafAnalyticsEngine::redundantTransmission(const std::string& supi,
     double dl_exp = experience(dl), ul_exp = experience(ul);
     double dl_var = var_of(dl),     ul_var = var_of(ul);
 
-    // Per-time-slot experience (§6.12 redTransExpPerTS) — the window split into
+    // Per-time-slot experience (§6.13 redTransExpPerTS) — the window split into
     // equal slots so a consumer can see when reliability dipped.
     const int slots = std::min(6, n);
     json per_ts = json::array();
@@ -938,7 +945,7 @@ json NwdafAnalyticsEngine::redundantTransmission(const std::string& supi,
     bool urllc_suitable = worst >= 95.0;
 
     json result = {
-        {"analyticsId", "REDUNDANT_TRANSMISSION"},
+        {"analyticsId", "RED_TRANS_EXP"},
         {"ts",          nowISO()},
         {"snssai",      {{"sst", config_.served_snssai_sst},
                          {"sd",  config_.served_snssai_sd}}},
